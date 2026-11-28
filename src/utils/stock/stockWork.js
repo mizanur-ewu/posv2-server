@@ -1,7 +1,7 @@
 const dayjs = require("dayjs");
 const apiError = require("../apiError");
 const { storeTransaction } = require("../storeTransaction");
-const { r2, r3, toDate, today, indexBy } = require("../helperFunction");
+const { r2, r3, r6, toDate, today, indexBy } = require("../helperFunction");
 
 /* ------------------------------------------------------------------ */
 /* small rules shared by every stock movement                          */
@@ -76,6 +76,9 @@ const LOT_FIELDS = [
   "date",
   "status",
   "discountId",
+  "entryUnitName",
+  "entryFactor",
+  "entryQty",
 ];
 const ISSUE_DETAIL_FIELDS = ["issuedQuantity", "soldQuantity", "returnedQuantity", "shortQuantity"];
 const DATE_FIELDS = new Set(["expiryDate", "date"]);
@@ -232,12 +235,16 @@ class StockWork {
         rootStockId,
         productId: data.productId,
         stockSummaryId: data.stockSummaryId,
-        purchasePrice: r2(data.purchasePrice),
+        purchasePrice: r6(data.purchasePrice),
         sellingPrice: r2(data.sellingPrice),
         vatPercent: Number(data.vatPercent) || 0,
         quantity: r3(data.quantity),
         expiryDate: toDate(data.expiryDate),
         date: toDate(data.date || today()),
+        // bought in another standard unit: what the entry said (2 ton), for the entry's own screens
+        entryUnitName: data.entryUnitName || null,
+        entryFactor: data.entryFactor || null,
+        entryQty: data.entryQty ?? null,
         sourceStockDetailsId: data.sourceStockDetailsId || null,
         discountId: data.discountId || null,
         createdById: this.ctx.userId,

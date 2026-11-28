@@ -1,8 +1,9 @@
 const dayjs = require("dayjs");
-const { r2, r3, toDate, ymd } = require("../helperFunction");
+const { r2, r3, r6, toDate, ymd } = require("../helperFunction");
 const { fail, lotAvailable, allocate, nextNo } = require("./stockWork");
 const { takeSerials, markSold, backInStock } = require("./serials");
 const { CASH } = require("./constants");
+const { loadConverter } = require("../units");
 
 const recalcDue = (inv) => r2(inv.totalAmount - inv.returnedAmount - (inv.totalPaid - inv.refundedAmount));
 
@@ -61,12 +62,28 @@ const createInvoice = async (work, payload) => {
   await checkMethods(tx, payments.filter((p) => Number(p.amount) > 0).map((p) => p.paymentMethodId));
   await work.loadProducts();
   await work.loadSkus(lines.map((l) => l.skuId));
+  // lines sold in another standard unit (shop option "unit conversion"): { saleUnitCode, saleQty, salePrice? }
+  const conv = lines.some((l) => l.saleUnitCode) ? await loadConverter(tx, ctx.storeId, fail) : null;
 
   // 1) allocate every SKU line before touching anything
   const pending = new Map();
-  const plan = lines.map((ln) => {
-    const sku = work.sku(ln.skuId);
+  const plan = lines.map((raw) => {
+    const sku = work.sku(raw.skuId);
     if (!sku) fail("SKU not found");
+    let ln = raw;
+    let su = null; // the sale unit: what the customer saw (500 gram × 72/kg); the stock moves in the product's unit
+    if (raw.saleUnitCode) {
+      const label = work.pName(sku.productId);
+      const u = conv.of(work.product(sku.productId), raw.saleUnitCode, label);
+      const saleQty = r3(raw.saleQty);
+      if (!(saleQty > 0)) fail(`${label}: quantity must be greater than 0`);
+      const salePrice = r6(raw.salePrice ?? sku.sellingPrice * u.factor);
+      if (!(salePrice >= 0)) fail("Price can't be negative");
+      const quantity = r3(saleQty * u.factor);
+      if (!(quantity > 0)) fail(`${label}: quantity is too small`);
+      su = { ...u, saleQty, salePrice, gross: r2(saleQty * salePrice) };
+      ln = { ...raw, quantity, unitPrice: r2(salePrice / u.factor) };
+    }
     if (!(Number(ln.quantity) > 0)) fail(`${work.pName(sku.productId)}: quantity must be greater than 0`);
     if (ln.unitPrice !== undefined && ln.unitPrice !== null && !(Number(ln.unitPrice) >= 0)) fail("Price can't be negative");
     let picks;
@@ -84,7 +101,7 @@ const createInvoice = async (work, payload) => {
       if (picks) picks.forEach((p) => pending.set(p.lot.id, r3((pending.get(p.lot.id) || 0) + p.q)));
     }
     if (!picks) fail(`Not enough stock for ${work.pName(sku.productId)} @ ${sku.sellingPrice}`);
-    return { ln, sku, picks };
+    return { ln, sku, picks, su };
   });
 
   // IMEI / serial products: the units sold are named on the line
@@ -101,17 +118,30 @@ const createInvoice = async (work, payload) => {
   const details = [];
   let subtotal = 0;
   let lineDiscounts = 0;
-  plan.forEach(({ ln, sku, picks }) => {
+  plan.forEach(({ ln, sku, picks, su }) => {
     const unitPrice = r2(ln.unitPrice ?? sku.sellingPrice);
     const lineQty = r3(ln.quantity);
     const lineDiscount = r2(ln.discount || 0);
     let discLeft = lineDiscount;
+    // sold in another unit: the line's amount is saleQty × salePrice (exact), shared over the lots by quantity
+    let grossLeft = su?.gross ?? 0;
+    let saleQtyLeft = su?.saleQty ?? 0;
     picks.forEach((p, idx) => {
       const lot = work.lot(p.lot.id);
-      const share = idx === picks.length - 1 ? discLeft : r2((lineDiscount * p.q) / lineQty);
+      const last = idx === picks.length - 1;
+      const share = last ? discLeft : r2((lineDiscount * p.q) / lineQty);
       discLeft = r2(discLeft - share);
-      const gross = r2(p.q * unitPrice);
+      let gross = r2(p.q * unitPrice);
+      let saleFields = {};
+      if (su) {
+        gross = last ? grossLeft : r2((su.gross * p.q) / lineQty);
+        grossLeft = r2(grossLeft - gross);
+        const saleQty = last ? saleQtyLeft : r3((su.saleQty * p.q) / lineQty);
+        saleQtyLeft = r3(saleQtyLeft - saleQty);
+        saleFields = { saleUnitCode: su.code, saleUnitName: su.name, saleFactor: su.factor, saleQty, salePrice: su.salePrice };
+      }
       details.push({
+        ...saleFields,
         ...work.tenant,
         stockDetailsId: lot.id,
         stockSummaryId: sku.id,

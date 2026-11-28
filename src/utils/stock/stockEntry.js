@@ -1,6 +1,7 @@
 const dayjs = require("dayjs");
-const { r2, r3, toDate, today } = require("../helperFunction");
+const { r2, r3, r6, toDate, today } = require("../helperFunction");
 const { ADJUSTMENT_TYPES } = require("./constants");
+const { loadConverter } = require("../units");
 const { fail, lotAvailable, nextNo } = require("./stockWork");
 const { addSerials } = require("./serials");
 
@@ -200,6 +201,35 @@ const repriceOldSku = async (work, oldSkuId, newPrice) => {
 /* Stock entry                                                         */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Lines bought in another standard unit (shop option "unit conversion"): { unitCode, quantity, purchasePrice }
+ * are per that unit (2 ton @ 94,000) → quantity and purchase price per product unit (2000 kg @ 94).
+ * The selling price is always per product unit. What the entry said is kept on the lot (entry*).
+ */
+const toProductUnits = async (work, lines) => {
+  if (!lines.some((l) => l.unitCode)) return lines;
+  await work.loadProducts();
+  const conv = await loadConverter(work.tx, work.ctx.storeId, fail);
+  return lines.map((ln) => {
+    if (!ln.unitCode) return ln;
+    const product = work.product(ln.productId);
+    if (!product) fail("Product not found");
+    if (conv.baseCode(product) === ln.unitCode) return { ...ln, unitCode: null };
+    const u = conv.of(product, ln.unitCode, work.pName(ln.productId));
+    const entryQty = r3(ln.quantity);
+    return {
+      ...ln,
+      quantity: r3(entryQty * u.factor),
+      purchasePrice: r6((Number(ln.purchasePrice) || 0) / u.factor),
+      entryUnitName: u.name,
+      entryFactor: u.factor,
+      entryQty,
+    };
+  });
+};
+
+const entryFields = (ln) => ({ entryUnitName: ln.entryUnitName || null, entryFactor: ln.entryFactor || null, entryQty: ln.entryQty ?? null });
+
 const checkLines = async (work, lines) => {
   const products = await work.loadProducts();
   lines.forEach((ln) => {
@@ -217,8 +247,9 @@ const checkMethod = async (tx, id) => {
 /** Every line always becomes a new lot, under the SKU of (product, selling price). */
 const createStock = async (work, payload) => {
   const { tx, ctx } = work;
-  const { supplierId, supplierRefNo, date, vatPercent = 0, remark, lines = [], payment } = payload;
-  if (!lines.length) fail("Add at least one product line");
+  const { supplierId, supplierRefNo, date, vatPercent = 0, remark, payment } = payload;
+  if (!(payload.lines || []).length) fail("Add at least one product line");
+  const lines = await toProductUnits(work, payload.lines);
   const refNo = supplierRefNo ? String(supplierRefNo).trim() : null;
   if (refNo && (await tx.stock.findFirst({ where: { ...work.where, supplierRefNo: refNo }, select: { id: true } }))) {
     fail(`Invoice no "${refNo}" already exists`);
@@ -255,6 +286,7 @@ const createStock = async (work, payload) => {
       quantity: ln.quantity,
       expiryDate: ln.expiryDate || null,
       date: stock.date,
+      ...entryFields(ln),
     });
     work.recalc(sku.id);
     const product = work.product(ln.productId);
@@ -303,8 +335,9 @@ const updateStock = async (work, stockId, payload) => {
   const { tx, ctx } = work;
   const stock = await tx.stock.findFirst({ where: { ...work.where, id: stockId } });
   if (!stock) fail("Stock entry not found");
-  const { supplierId, supplierRefNo, date, vatPercent = 0, remark, lines = [], payment } = payload;
-  if (!lines.length) fail("Add at least one product line");
+  const { supplierId, supplierRefNo, date, vatPercent = 0, remark, payment } = payload;
+  if (!(payload.lines || []).length) fail("Add at least one product line");
+  const lines = await toProductUnits(work, payload.lines);
   const refNo = supplierRefNo ? String(supplierRefNo).trim() : null;
   if (refNo && (await tx.stock.findFirst({ where: { ...work.where, supplierRefNo: refNo, id: { not: stockId } }, select: { id: true } }))) {
     fail(`Invoice no "${refNo}" already exists`);
@@ -337,7 +370,7 @@ const updateStock = async (work, stockId, payload) => {
     if (!lot) fail("Lot not found on this entry");
     if (used.has(lot.id)) {
       const name = work.pName(lot.productId);
-      if (ln.productId !== lot.productId || r2(ln.purchasePrice) !== r2(lot.purchasePrice) || r2(ln.sellingPrice) !== r2(lot.sellingPrice)) {
+      if (ln.productId !== lot.productId || Math.abs(r6(ln.purchasePrice) - r6(lot.purchasePrice)) > 0.00001 || r2(ln.sellingPrice) !== r2(lot.sellingPrice)) {
         fail(`${name}: product and prices of a lot with sales can't change`);
       }
       if (r3(ln.quantity) < lotMinQty(lot, entry) - 0.0005) {
@@ -349,7 +382,7 @@ const updateStock = async (work, stockId, payload) => {
   // the new total can't drop below what is already paid / returned, and a payment can't exceed the due
   const money = await entryMoney(tx, ctx.storeId, stockId, entry);
   const before = stockTotalsFrom({ stock, entryLots: entry, ...money });
-  const newSub = r2(lines.reduce((a, l) => a + r3(l.quantity) * r2(l.purchasePrice), 0));
+  const newSub = r2(lines.reduce((a, l) => a + r3(l.quantity) * r6(l.purchasePrice), 0));
   const newTotal = r2(newSub + (newSub * (Number(vatPercent) || 0)) / 100);
   if (before.paid + before.returned > newTotal + 0.005) {
     fail(`The new total ${newTotal} is less than what is already paid and returned (${r2(before.paid + before.returned)})`);
@@ -377,16 +410,18 @@ const updateStock = async (work, stockId, payload) => {
       if (used.has(lot.id)) {
         lot.quantity = r3(ln.quantity - splitOutQty(lot, entry));
         lot.expiryDate = expiryDate;
+        Object.assign(lot, entryFields(ln));
       } else {
         const sku = await work.findOrCreateSku(ln.productId, ln.sellingPrice);
         Object.assign(lot, {
           productId: ln.productId,
           stockSummaryId: sku.id,
-          purchasePrice: r2(ln.purchasePrice),
+          purchasePrice: r6(ln.purchasePrice),
           sellingPrice: sku.sellingPrice,
           vatPercent: Number(ln.vatPercent) || 0,
           quantity: r3(ln.quantity),
           expiryDate,
+          ...entryFields(ln),
         });
       }
       lot.date = updated.date;
@@ -404,6 +439,7 @@ const updateStock = async (work, stockId, payload) => {
       quantity: ln.quantity,
       expiryDate,
       date: updated.date,
+      ...entryFields(ln),
     });
   }
 

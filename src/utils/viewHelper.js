@@ -21,7 +21,7 @@ const loadLookups = async (client, storeId, { lots = false } = {}) => {
   const where = { storeId };
   const [products, units, categories, brands, users, employees, customers, skus, discounts, paymentMethods, allLots] = await Promise.all([
     client.product.findMany({ where }),
-    client.unit.findMany({ where, select: { id: true, name: true } }),
+    client.unit.findMany({ where, select: { id: true, name: true, code: true } }),
     client.category.findMany({ where, select: { id: true, name: true } }),
     client.brand.findMany({ where, select: { id: true, name: true } }),
     client.user.findMany({ where, select: { id: true, name: true, roleId: true, phone: true, status: true } }),
@@ -58,6 +58,7 @@ const loadLookups = async (client, storeId, { lots = false } = {}) => {
       trackSerial: !!p?.trackSerial,
       warrantyMonths: p?.warrantyMonths || 0,
       unit: L.units.get(p?.unitId)?.name || "",
+      unitCode: L.units.get(p?.unitId)?.code || null, // standard unit (unit conversion), e.g. kg
       category: L.categories.get(p?.categoryId)?.name || null,
       brand: L.brands.get(p?.brandId)?.name || null,
     };
@@ -168,10 +169,10 @@ const invoiceViews = async (client, L, invoices, { withDetails = false } = {}) =
         const lot = lots.get(d.stockDetailsId);
         return { ...d, ...L.pInfo(d.productId), sku: sku?.sku, skuDiscount: L.skuDiscount(sku), lotNo: lot?.seq, expiryDate: lot?.expiryDate };
       });
-      // grouped by SKU for printing
+      // grouped by SKU for printing (and by the unit it was sold in: 500 gram × 72/kg)
       const g = {};
       v.details.forEach((d) => {
-        const k = `${d.stockSummaryId}|${d.unitPrice}`;
+        const k = `${d.stockSummaryId}|${d.unitPrice}|${d.saleUnitCode || ""}|${d.salePrice ?? ""}`;
         g[k] ||= {
           key: k,
           productId: d.productId,
@@ -187,7 +188,13 @@ const invoiceViews = async (client, L, invoices, { withDetails = false } = {}) =
           discount: 0,
           total: 0,
           returned: 0,
+          saleUnitCode: d.saleUnitCode || null,
+          saleUnitName: d.saleUnitName || null,
+          saleFactor: d.saleFactor || null,
+          salePrice: d.salePrice ?? null,
+          saleQty: d.saleUnitCode ? 0 : null,
         };
+        if (d.saleUnitCode) g[k].saleQty = r3(g[k].saleQty + (d.saleQty || 0));
         g[k].quantity = r3(g[k].quantity + d.salesQuantity);
         g[k].discount = r2(g[k].discount + d.discountAmount);
         g[k].total = r2(g[k].total + d.total);

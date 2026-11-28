@@ -3,8 +3,9 @@ const { logger } = require("../utils/logger");
 const { prisma } = require("../config/db");
 const apiError = require("../utils/apiError");
 const { shopEvent } = require("../services/sms/sms");
-const { r2, ctxOf, boolParam } = require("../utils/helperFunction");
+const { r2, r6, ctxOf, boolParam } = require("../utils/helperFunction");
 const { roleCan } = require("../utils/permissions");
+const { factorOf } = require("../utils/units");
 const { stockTransaction } = require("../utils/stock/stockWork");
 const { storeTransaction } = require("../utils/storeTransaction");
 const { createInvoice, receivePayment, deleteInvoice } = require("../utils/stock/sales");
@@ -88,11 +89,18 @@ exports.createPosInvoice = async (req, res, next) => {
     if (!canPrice) {
       const skus = await prisma.stockSummary.findMany({
         where: { storeId: req.storeId, id: { in: lines.map((l) => l.skuId) } },
-        select: { id: true, sellingPrice: true },
+        select: { id: true, sellingPrice: true, product: { select: { unit: { select: { code: true } } } } },
       });
       const changed = lines.some((l) => {
         const sku = skus.find((s) => s.id === l.skuId);
-        return sku && l.unitPrice != null && r2(l.unitPrice) !== r2(sku.sellingPrice);
+        if (!sku) return false;
+        if (l.saleUnitCode) {
+          // a price per gram / ton … must be the shelf price converted (0.072 per gram for 72/kg)
+          if (l.salePrice == null) return false;
+          const f = factorOf(l.saleUnitCode, sku.product?.unit?.code);
+          return f === null || Math.abs(r6(l.salePrice) - r6(sku.sellingPrice * f)) > 0.0000015;
+        }
+        return l.unitPrice != null && r2(l.unitPrice) !== r2(sku.sellingPrice);
       });
       if (changed) throw apiError.forbidden("You can't change the price");
     }

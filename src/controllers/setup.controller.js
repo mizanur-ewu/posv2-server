@@ -6,6 +6,7 @@ const { nextCounter } = require("../utils/stock/stockWork");
 const { ensureStarter } = require("../utils/platform");
 const { isShopType, cleanText } = require("../utils/shopTypes");
 const { cleanMethodIds } = require("../utils/stock/constants");
+const { standardUnit } = require("../utils/units");
 
 /* ---------------- setup assistant ---------------- */
 /*
@@ -52,6 +53,52 @@ const upsertNames = async (tx, model, ten, names) => {
   return { ids, added };
 };
 
+/**
+ * Units with their mapping, as the owner picked them: [{ name, code }] – code is a standard unit (kg, pcs …) or
+ * null for a plain unit (Box, Bag …). Nothing is guessed from a name.
+ */
+const unitList = (list) => {
+  if (list === undefined || list === null) return [];
+  if (!Array.isArray(list)) throw apiError.badRequest("Units: send a list");
+  if (list.length > MAX_ROWS) throw apiError.badRequest(`Units: at most ${MAX_ROWS} at a time`);
+  const seen = new Set();
+  const out = [];
+  list.forEach((x) => {
+    const name = cleanText(typeof x === "string" ? x : x?.name, 80);
+    const code = x && typeof x === "object" && x.code ? String(x.code) : null;
+    if (code && !standardUnit(code)) throw apiError.badRequest(`Unit ${name}: unknown standard unit`);
+    if (name && !seen.has(key(name))) {
+      seen.add(key(name));
+      out.push({ name, code });
+    }
+  });
+  return out;
+};
+
+/**
+ * Creates the units the shop doesn't have yet, with their mapping. A unit whose standard unit the shop already
+ * has under another name (e.g. "Kg" when "KG" is mapped to kg) is not made twice: its name points at that one.
+ * Returns lower-case name → id for old and new units.
+ */
+const upsertUnits = async (tx, ten, units) => {
+  const existing = await tx.unit.findMany({ where: { storeId: ten.storeId }, select: { id: true, name: true, code: true } });
+  const ids = new Map(existing.map((r) => [key(r.name), r.id]));
+  const byCode = new Map(existing.filter((r) => r.code).map((r) => [r.code, r.id]));
+  let added = 0;
+  for (const u of units) {
+    if (ids.has(key(u.name))) continue;
+    if (u.code && byCode.has(u.code)) {
+      ids.set(key(u.name), byCode.get(u.code));
+      continue;
+    }
+    const row = await tx.unit.create({ data: { ...ten, name: u.name, code: u.code } });
+    ids.set(key(u.name), row.id);
+    if (u.code) byCode.set(u.code, row.id);
+    added += 1;
+  }
+  return { ids, added };
+};
+
 const money = (v, label) => {
   const n = v === undefined || v === null || v === "" ? 0 : Number(v);
   if (!Number.isFinite(n) || n < 0) throw apiError.badRequest(`${label}: prices can't be negative`);
@@ -60,7 +107,7 @@ const money = (v, label) => {
 
 /**
  * Save what the owner kept in the setup assistant.
- * Body: { shopType?, useVariants?, useSerials?, allowDue?, payMethodIds?, units: [name], categories: [name], brands: [name],
+ * Body: { shopType?, useVariants?, useSerials?, useUnitConversion?, allowDue?, payMethodIds?, units: [{ name, code }], categories: [name], brands: [name],
  *         expenseCategories: [name], suppliers: [{ name, phone }],
  *         products: [{ name, category, brand, unit, purchasePrice, sellingPrice, trackSerial, warrantyMonths }] }
  * Products point at units / categories / brands by name (from the lists above or already in the shop).
@@ -69,7 +116,7 @@ exports.applySetup = async (req, res, next) => {
   try {
     const b = req.body || {};
     if (b.shopType !== undefined && b.shopType !== null && !isShopType(b.shopType)) throw apiError.badRequest("Select the shop category");
-    const units = nameList(b.units, "Units");
+    const units = unitList(b.units);
     const categories = nameList(b.categories, "Categories");
     const brands = nameList(b.brands, "Brands");
     const expenseCategories = nameList(b.expenseCategories, "Expense categories");
@@ -101,13 +148,12 @@ exports.applySetup = async (req, res, next) => {
         if (b.shopType) data.shopType = b.shopType;
         if (b.useVariants !== undefined) data.useVariants = !!b.useVariants;
         if (b.useSerials !== undefined) data.useSerials = !!b.useSerials;
+        if (b.useUnitConversion !== undefined) data.useUnitConversion = !!b.useUnitConversion;
         if (b.allowDue !== undefined) data.allowDue = !!b.allowDue;
         if (b.payMethodIds !== undefined) data.payMethodIds = cleanMethodIds(b.payMethodIds);
         const store = await tx.store.update({ where: { id: req.storeId }, data });
 
-        // units the products need are added even when the owner removed them from the unit list
-        const unitNames = nameList([...units, ...products.map((p) => p.unit).filter(Boolean)], "Units");
-        const u = await upsertNames(tx, "unit", ten, unitNames);
+        const u = await upsertUnits(tx, ten, units);
         const c = await upsertNames(tx, "category", ten, nameList([...categories, ...products.map((p) => p.category).filter(Boolean)], "Categories"));
         const br = await upsertNames(tx, "brand", ten, nameList([...brands, ...products.map((p) => p.brand).filter(Boolean)], "Brands"));
         const ex = await upsertNames(tx, "expenseCategory", ten, expenseCategories);

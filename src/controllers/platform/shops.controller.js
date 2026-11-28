@@ -61,6 +61,7 @@ const shopRow = (store, settings, stats, sales) => ({
   smsBalance: store.smsBalance,
   useVariants: store.useVariants,
   useSerials: store.useSerials,
+  useUnitConversion: store.useUnitConversion,
   createdAt: store.createdAt,
   owner: stats?.owner || null,
   users: stats?.users || 0,

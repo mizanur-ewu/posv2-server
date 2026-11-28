@@ -21,6 +21,7 @@ const {
   deleteStock,
 } = require("../utils/stock/stockEntry");
 const { loadLookups, skuViews, skuView } = require("../utils/viewHelper");
+const { factorOf } = require("../utils/units");
 
 /** Entry lots (own + split) grouped by stock entry. */
 const groupByRoot = (lots) => {
@@ -239,17 +240,19 @@ exports.checkPriceConflicts = async (req, res, next) => {
     const products = indexBy(
       await prisma.product.findMany({
         where: { storeId: req.storeId },
-        select: { id: true, name: true },
+        select: { id: true, name: true, unit: { select: { code: true } } },
       }),
     );
     const data = [];
     for (const [idx, l] of lines.entries()) {
       if (!l?.productId) continue;
+      // a line bought in another unit (2 ton @ 94,000): its purchase price per product unit
+      const f = l.unitCode ? factorOf(l.unitCode, products.get(l.productId)?.unit?.code) : 1;
       const c = await priceChangeConflict(
         prisma,
         req.storeId,
         l.productId,
-        l.purchasePrice,
+        f ? Number(l.purchasePrice) / f : l.purchasePrice,
         l.sellingPrice,
       );
       if (c)

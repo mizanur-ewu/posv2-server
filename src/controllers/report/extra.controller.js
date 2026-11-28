@@ -476,7 +476,7 @@ exports.getSalesBy = async (req, res, next) => {
         const billShare = lineSum ? (billDisc * d.total) / lineSum : 0;
         g.soldQty += d.salesQuantity;
         g.returnedQty += d.returnedQuantity;
-        g.gross += d.unitPrice * netQty;
+        g.gross += (d.total + d.discountAmount) * ratio; // the line's own gross (exact also for lines sold in another unit)
         g.discount += (d.discountAmount + billShare) * ratio;
         g.net += (d.total - billShare) * ratio;
         g.cost += netQty * d.purchasePrice;

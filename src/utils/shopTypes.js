@@ -23,13 +23,19 @@ const SHOP_TYPES = {
   agro: {},
   pharmacy: {},
   furniture: {},
+  grocery: { useUnitConversion: true },
+  building: { useUnitConversion: true },
   other: {},
 };
 
 const isShopType = (k) => Object.prototype.hasOwnProperty.call(SHOP_TYPES, k);
 
 /** Options a new shop of this kind starts with. */
-const typeOptions = (k) => ({ useVariants: !!SHOP_TYPES[k]?.useVariants, useSerials: !!SHOP_TYPES[k]?.useSerials });
+const typeOptions = (k) => ({
+  useVariants: !!SHOP_TYPES[k]?.useVariants,
+  useSerials: !!SHOP_TYPES[k]?.useSerials,
+  useUnitConversion: !!SHOP_TYPES[k]?.useUnitConversion,
+});
 
 /** Trimmed text or null, cut to `max` characters. */
 const cleanText = (v, max = 60) => {

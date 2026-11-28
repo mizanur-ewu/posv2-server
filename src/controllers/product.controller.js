@@ -5,6 +5,7 @@ const apiError = require("../utils/apiError");
 const { r2, r3, tenant, ctxOf } = require("../utils/helperFunction");
 const { stockTransaction, nextCounter } = require("../utils/stock/stockWork");
 const { createStock } = require("../utils/stock/stockEntry");
+const { standardUnit } = require("../utils/units");
 
 /* ---------------- products ---------------- */
 
@@ -23,7 +24,7 @@ exports.getAllProduct = async (req, res, next) => {
         include: {
           category: { select: { name: true } },
           brand: { select: { name: true } },
-          unit: { select: { name: true } },
+          unit: { select: { name: true, code: true } },
         },
       }),
       prisma.stockSummary.findMany({
@@ -42,6 +43,7 @@ exports.getAllProduct = async (req, res, next) => {
         category: category?.name,
         brand: brand?.name,
         unit: unit?.name,
+        unitCode: unit?.code || null, // standard unit (unit conversion), e.g. kg
         stockQuantity: r3(own.reduce((a, s) => a + s.stockQuantity, 0)),
         issuedQuantity: r3(own.reduce((a, s) => a + s.issuedQuantity, 0)),
         skuPrices: own.filter((s) => s.stockQuantity > 0).map((s) => s.sellingPrice).sort((a, b) => a - b),
@@ -222,6 +224,11 @@ exports.updateProduct = async (req, res, next) => {
     const kids = existing.hasVariants ? await prisma.product.findMany({ where: { storeId: req.storeId, parentId: id }, orderBy: { code: "asc" } }) : [];
     const family = [id, ...kids.map((k) => k.id)];
 
+    // stock is counted in the product's unit: changing it would turn 100 kg into 100 gram
+    if (clean.unitId !== existing.unitId && (await unitsInHand(req.storeId, family)) > 0) {
+      throw apiError.badRequest("This product has stock, so its unit can't be changed. Sell or adjust the stock to 0 first, or make a new product.");
+    }
+
     // IMEI tracking can only start before there is stock, and stop when no IMEI unit is in stock
     if (clean.trackSerial !== existing.trackSerial) {
       const store = await prisma.store.findUnique({ where: { id: req.storeId }, select: { useSerials: true } });
@@ -311,13 +318,39 @@ exports.getMasters = async (req, res, next) => {
   }
 };
 
+/**
+ * The mapping of a unit (units only): `code` in the body is a standard unit (kg, pcs …) or "" / null for a plain
+ * unit (Box, Bag …). A new unit must say which – nothing is guessed from its name, and the name is saved as
+ * typed. Left out on an edit, the mapping stays. One unit per standard unit, and a unit whose products have
+ * stock keeps its mapping (the stock is counted in it).
+ */
+const unitCode = async (req, name, existing) => {
+  const given = req.body.code;
+  if (given === undefined) {
+    if (existing) return existing.code;
+    throw apiError.badRequest("Choose the unit's mapping: a standard unit, or a plain unit with no conversion");
+  }
+  const code = given ? String(given) : null;
+  if (code && !standardUnit(code)) throw apiError.badRequest("Unknown standard unit");
+  const clash = code && (await prisma.unit.findFirst({ where: { storeId: req.storeId, code, ...(existing ? { id: { not: existing.id } } : {}) }, select: { name: true } }));
+  if (clash) throw apiError.conflict(`Unit "${clash.name}" is already mapped to ${standardUnit(code).name}`);
+  if (existing?.code && code !== existing.code) {
+    const ids = (await prisma.product.findMany({ where: { storeId: req.storeId, unitId: existing.id }, select: { id: true } })).map((p) => p.id);
+    if (ids.length && (await unitsInHand(req.storeId, ids)) > 0) {
+      throw apiError.badRequest(`Products in "${existing.name}" have stock, so it stays ${standardUnit(existing.code).name}`);
+    }
+  }
+  return code;
+};
+
 exports.createMaster = async (req, res, next) => {
   try {
     const m = masterOf(req.params.kind);
     const name = String(req.body.name || "").trim();
     if (!name) throw apiError.badRequest("Name is required");
     await checkMasterName(m, req.storeId, name);
-    const item = await prisma[m.model].create({ data: { ...tenant(req), name } });
+    const extra = m.model === "unit" ? { code: await unitCode(req, name, null) } : {};
+    const item = await prisma[m.model].create({ data: { ...tenant(req), name, ...extra } });
     return res.status(201).json({ status: "success", message: `${m.label} created`, data: item });
   } catch (error) {
     logger.error(`Master creation error: ${error.message}`);
@@ -331,9 +364,11 @@ exports.updateMaster = async (req, res, next) => {
     const id = req.params.id;
     const name = String(req.body.name || "").trim();
     if (!name) throw apiError.badRequest("Name is required");
-    if (!(await prisma[m.model].findFirst({ where: { id, storeId: req.storeId } }))) throw apiError.notFound(`${m.label} not found`);
+    const existing = await prisma[m.model].findFirst({ where: { id, storeId: req.storeId } });
+    if (!existing) throw apiError.notFound(`${m.label} not found`);
     await checkMasterName(m, req.storeId, name, id);
-    const item = await prisma[m.model].update({ where: { id }, data: { name } });
+    const extra = m.model === "unit" ? { code: await unitCode(req, name, existing) } : {};
+    const item = await prisma[m.model].update({ where: { id }, data: { name, ...extra } });
     return res.status(200).json({ status: "success", message: `${m.label} updated`, data: item });
   } catch (error) {
     logger.error(`Master update error: ${error.message}`);

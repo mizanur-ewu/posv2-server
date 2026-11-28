@@ -106,13 +106,22 @@ const makeShopCode = async (client, name, wanted) => {
 };
 
 /** Ready-made lists so a shop that skips the setup assistant can still start selling. */
-const STARTER_UNITS = ["Pcs", "Box", "Kg", "Gram", "Litre", "Dozen", "Packet"];
+// each with its mapping: a standard unit code (unit conversion), or null for a plain unit
+const STARTER_UNITS = [
+  { name: "Pcs", code: "pcs" },
+  { name: "Box", code: null },
+  { name: "Kg", code: "kg" },
+  { name: "Gram", code: "g" },
+  { name: "Litre", code: "l" },
+  { name: "Dozen", code: "dozen" },
+  { name: "Packet", code: null },
+];
 const STARTER_EXPENSES = ["Rent", "Salary", "Electricity", "Transport", "Others"];
 
 /** Adds the starter units / expense categories when the shop has none yet. */
 const ensureStarter = async (tx, tenant) => {
   const [units, expenses] = await Promise.all([tx.unit.count({ where: { storeId: tenant.storeId } }), tx.expenseCategory.count({ where: { storeId: tenant.storeId } })]);
-  if (!units) await tx.unit.createMany({ data: STARTER_UNITS.map((n) => ({ ...tenant, name: n })) });
+  if (!units) await tx.unit.createMany({ data: STARTER_UNITS.map((u) => ({ ...tenant, ...u })) });
   if (!expenses) await tx.expenseCategory.createMany({ data: STARTER_EXPENSES.map((n) => ({ ...tenant, name: n })) });
 };
 

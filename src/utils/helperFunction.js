@@ -6,6 +6,9 @@ const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 /** Round to 3 decimals (quantity). */
 const r3 = (n) => Math.round((Number(n) || 0) * 1000) / 1000;
 
+/** Round to 6 decimals (a lot's purchase price per unit: 145 per dozen = 12.083333 per pcs). */
+const r6 = (n) => Math.round((Number(n) || 0) * 1e6) / 1e6;
+
 /** Business date "YYYY-MM-DD" (server runs in the store time zone, see TZ in .env). */
 const ymd = (d) => dayjs(d || undefined).format("YYYY-MM-DD");
 
@@ -61,6 +64,7 @@ const boolParam = (v) => v === true || v === "true" || v === "1";
 module.exports = {
   r2,
   r3,
+  r6,
   ymd,
   today,
   toDate,
