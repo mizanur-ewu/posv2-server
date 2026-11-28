@@ -306,6 +306,7 @@ model Store {
   binNo         String? // VAT registration no (BIN), printed on receipts
   useVariants   Boolean    @default(false) // products can have variants (size, colour …)
   useSerials    Boolean    @default(false) // products can track IMEI / serial numbers and warranty
+  useUnitConversion Boolean @default(false) // buy / sell in other standard units of the same kind (kg ↔ gram, dozen ↔ pcs)
   allowDue      Boolean    @default(true) // POS: a named customer may pay part now and owe the rest
   payMethodIds  String[]   @default([]) // payment methods the shop takes at POS; empty = DEFAULT_SHOP_METHODS
   smsBalance    Int        @default(0) // SMS credits left (topped up by the platform)
@@ -423,6 +424,7 @@ model User {
 model Unit {
   id        String    @id @default(cuid())
   name      String
+  code      String? // standard unit this is (src/utils/units.js: kg, g, ton, pcs, dozen …); null = a plain unit (Box, Bag …)
   storeId   String
   companyId String
   createdAt DateTime  @default(now())
@@ -431,6 +433,7 @@ model Unit {
   products  Product[]
 
   @@unique([storeId, name])
+  @@unique([storeId, code])
 }
 
 model Category {
@@ -582,6 +585,10 @@ model StockDetails {
   issuedQuantity       Decimal      @default(0) @db.Decimal(14, 3) // out with SR / delivery man
   expiryDate           DateTime?    @db.Date
   date                 DateTime     @db.Date
+  // bought in another standard unit (unit conversion): what the stock entry said, e.g. 2 ton; quantity is in the product's unit
+  entryUnitName        String?
+  entryFactor          Decimal?     @db.Decimal(18, 6) // 1 entry unit = this many product units
+  entryQty             Decimal?     @db.Decimal(14, 3)
   sourceStockDetailsId String? // set when this lot was split from another lot
   discountId           String? // set on lots that belong to a discount SKU
   status               Status       @default(active)
@@ -975,6 +982,13 @@ model InvoiceDetails {
   discountAmount   Decimal      @default(0) @db.Decimal(14, 2)
   total            Decimal      @default(0) @db.Decimal(14, 2)
   returnedQuantity Decimal      @default(0) @db.Decimal(14, 3)
+  // sold in another standard unit (unit conversion): what the customer saw, e.g. 500 gram × 72/kg.
+  // salesQuantity / unitPrice stay in the product's unit; these are for the receipt only.
+  saleUnitCode     String?
+  saleUnitName     String?
+  saleFactor       Decimal?     @db.Decimal(18, 6) // 1 sale unit = this many product units
+  saleQty          Decimal?     @db.Decimal(14, 3) // this row's share, in the sale unit
+  salePrice        Decimal?     @db.Decimal(14, 4) // price per sale unit
   storeId          String
   companyId        String
   invoice          SalesInvoice @relation(fields: [salesInvoiceId], references: [id], onDelete: Cascade)
