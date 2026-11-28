@@ -269,7 +269,6 @@ exports.checkPriceConflicts = async (req, res, next) => {
 /* ---------------- SKU / lots ---------------- */
 exports.getSkus = async (req, res, next) => {
   try {
-    console.log("first");
     await ensureDiscountsSwept(prisma, ctxOf(req));
     const L = await loadLookups(prisma, req.storeId, { lots: true });
     const onlyAvailable = boolParam(req.query.onlyAvailable);
