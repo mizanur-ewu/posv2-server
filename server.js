@@ -93,9 +93,9 @@ app.use("/api/v1/auth/signup", authLimiter); // new shops: same strict limit
 app.use("/api/v1/auth/forgot", authLimiter); // SMS codes
 app.use("/api/v1/auth/reset", authLimiter);
 
-// Logger middleware (passwords are never written to the log)
+// Logger middleware (passwords and photo data are never written to the log)
 app.use((req, res, next) => {
-  const { password, currentPassword, newPassword, code, ...body } = req.body || {};
+  const { password, currentPassword, newPassword, code, image, ...body } = req.body || {};
   logger.info(`${req.method} ${req.originalUrl}`, {
     body,
     query: req.query,

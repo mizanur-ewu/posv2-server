@@ -99,6 +99,37 @@ const upsertUnits = async (tx, ten, units) => {
   return { ids, added };
 };
 
+/** Sub categories with the category they go under: [{ name, category }], unique per category (case-insensitive). */
+const subList = (list) => {
+  if (list === undefined || list === null) return [];
+  if (!Array.isArray(list)) throw apiError.badRequest("Sub categories: send a list");
+  if (list.length > MAX_ROWS) throw apiError.badRequest(`Sub categories: at most ${MAX_ROWS} at a time`);
+  const seen = new Set();
+  const k = (x) => `${key(x.category)}|${key(x.name)}`;
+  return list
+    .map((x) => ({ name: cleanText(x?.name, 80), category: cleanText(x?.category, 80) }))
+    .filter((x) => x.name && x.category && !seen.has(k(x)) && seen.add(k(x)));
+};
+
+/**
+ * Creates the sub categories missing under their category (category ids from upsertNames) and returns a map
+ * "category|sub" (lower-case) → id covering the old and the new ones.
+ */
+const upsertSubs = async (tx, ten, categoryIds, subs) => {
+  const existing = await tx.subCategory.findMany({ where: { storeId: ten.storeId }, select: { id: true, name: true, categoryId: true } });
+  const k = (categoryId, name) => `${categoryId}|${key(name)}`;
+  const ids = new Map(existing.map((r) => [k(r.categoryId, r.name), r.id]));
+  let added = 0;
+  for (const sub of subs) {
+    const categoryId = categoryIds.get(key(sub.category));
+    if (!categoryId || ids.has(k(categoryId, sub.name))) continue;
+    const row = await tx.subCategory.create({ data: { ...ten, name: sub.name, categoryId } });
+    ids.set(k(categoryId, sub.name), row.id);
+    added += 1;
+  }
+  return { ids, added };
+};
+
 const money = (v, label) => {
   const n = v === undefined || v === null || v === "" ? 0 : Number(v);
   if (!Number.isFinite(n) || n < 0) throw apiError.badRequest(`${label}: prices can't be negative`);
@@ -107,9 +138,10 @@ const money = (v, label) => {
 
 /**
  * Save what the owner kept in the setup assistant.
- * Body: { shopType?, useVariants?, useSerials?, useUnitConversion?, allowDue?, payMethodIds?, units: [{ name, code }], categories: [name], brands: [name],
+ * Body: { shopType?, useVariants?, useSerials?, useUnitConversion?, useSubCategories?, allowDue?, payMethodIds?, units: [{ name, code }], categories: [name], brands: [name],
+ *         subCategories: [{ name, category }] (only kept while the shop option is on),
  *         expenseCategories: [name], suppliers: [{ name, phone }],
- *         products: [{ name, category, brand, unit, purchasePrice, sellingPrice, trackSerial, warrantyMonths }] }
+ *         products: [{ name, category, subCategory, brand, unit, purchasePrice, sellingPrice, trackSerial, warrantyMonths }] }
  * Products point at units / categories / brands by name (from the lists above or already in the shop).
  */
 exports.applySetup = async (req, res, next) => {
@@ -118,6 +150,7 @@ exports.applySetup = async (req, res, next) => {
     if (b.shopType !== undefined && b.shopType !== null && !isShopType(b.shopType)) throw apiError.badRequest("Select the shop category");
     const units = unitList(b.units);
     const categories = nameList(b.categories, "Categories");
+    const subCategories = subList(b.subCategories);
     const brands = nameList(b.brands, "Brands");
     const expenseCategories = nameList(b.expenseCategories, "Expense categories");
     if (b.suppliers !== undefined && !Array.isArray(b.suppliers)) throw apiError.badRequest("Suppliers: send a list");
@@ -133,6 +166,7 @@ exports.applySetup = async (req, res, next) => {
         name,
         unit: cleanText(p.unit, 80),
         category: cleanText(p.category, 80),
+        subCategory: cleanText(p.subCategory, 80),
         brand: cleanText(p.brand, 80),
         purchasePrice,
         sellingPrice,
@@ -149,12 +183,16 @@ exports.applySetup = async (req, res, next) => {
         if (b.useVariants !== undefined) data.useVariants = !!b.useVariants;
         if (b.useSerials !== undefined) data.useSerials = !!b.useSerials;
         if (b.useUnitConversion !== undefined) data.useUnitConversion = !!b.useUnitConversion;
+        if (b.useSubCategories !== undefined) data.useSubCategories = !!b.useSubCategories;
         if (b.allowDue !== undefined) data.allowDue = !!b.allowDue;
         if (b.payMethodIds !== undefined) data.payMethodIds = cleanMethodIds(b.payMethodIds);
         const store = await tx.store.update({ where: { id: req.storeId }, data });
 
         const u = await upsertUnits(tx, ten, units);
-        const c = await upsertNames(tx, "category", ten, nameList([...categories, ...products.map((p) => p.category).filter(Boolean)], "Categories"));
+        // sub categories only while the option is on; the category a kept sub category goes under is added too
+        const subs = store.useSubCategories ? subCategories : [];
+        const c = await upsertNames(tx, "category", ten, nameList([...categories, ...products.map((p) => p.category).filter(Boolean), ...subs.map((x) => x.category)], "Categories"));
+        const sc = await upsertSubs(tx, ten, c.ids, [...subs, ...(store.useSubCategories ? products.filter((p) => p.category && p.subCategory).map((p) => ({ name: p.subCategory, category: p.category })) : [])]);
         const br = await upsertNames(tx, "brand", ten, nameList([...brands, ...products.map((p) => p.brand).filter(Boolean)], "Brands"));
         const ex = await upsertNames(tx, "expenseCategory", ten, expenseCategories);
 
@@ -184,6 +222,7 @@ exports.applySetup = async (req, res, next) => {
               name: p.name,
               unitId,
               categoryId: p.category ? c.ids.get(key(p.category)) || null : null,
+              subCategoryId: store.useSubCategories && p.category && p.subCategory ? sc.ids.get(`${c.ids.get(key(p.category))}|${key(p.subCategory)}`) || null : null,
               brandId: p.brand ? br.ids.get(key(p.brand)) || null : null,
               purchasePrice: p.purchasePrice,
               sellingPrice: p.sellingPrice,
@@ -195,7 +234,7 @@ exports.applySetup = async (req, res, next) => {
           oldProducts.add(key(p.name));
           productsAdded += 1;
         }
-        return { units: u.added, categories: c.added, brands: br.added, expenseCategories: ex.added, suppliers: suppliersAdded, products: productsAdded };
+        return { units: u.added, categories: c.added, subCategories: sc.added, brands: br.added, expenseCategories: ex.added, suppliers: suppliersAdded, products: productsAdded };
       },
       { timeout: 30_000 },
     );

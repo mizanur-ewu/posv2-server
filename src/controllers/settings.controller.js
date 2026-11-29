@@ -34,10 +34,11 @@ exports.getMeta = async (req, res, next) => {
       getPlatformSettings(),
       prisma.announcement.findMany({ where: { active: true, OR: [{ endDate: null }, { endDate: { gte: today } }] }, orderBy: { createdAt: "desc" } }),
     ]);
-    const [store, units, categories, brands, suppliers, paymentMethods, areas, routes, employees, users, roles] = await Promise.all([
+    const [store, units, categories, subCategories, brands, suppliers, paymentMethods, areas, routes, employees, users, roles] = await Promise.all([
       prisma.store.findUnique({ where: { id: req.storeId }, include: { company: { select: { name: true } }, plan: true } }),
       prisma.unit.findMany({ where, ...byName }),
       prisma.category.findMany({ where, ...byName }),
+      prisma.subCategory.findMany({ where, ...byName }),
       prisma.brand.findMany({ where, ...byName }),
       prisma.supplier.findMany({ where, ...byName }),
       prisma.paymentMethod.findMany({ orderBy: { sortOrder: "asc" } }),
@@ -51,7 +52,7 @@ exports.getMeta = async (req, res, next) => {
     return res.status(200).json({
       status: "success",
       data: {
-        store: { id: store.id, code: store.code, name: store.name, address: store.address, phone: store.phone, binNo: store.binNo, useVariants: store.useVariants, useSerials: store.useSerials, useUnitConversion: store.useUnitConversion, allowDue: store.allowDue, payMethodIds: shopMethodIds(store), shopType: store.shopType, district: store.district, thana: store.thana, setupPending: store.setupPending, smsBalance: store.smsBalance, companyId: store.companyId, companyName: store.company?.name, createdAt: store.createdAt },
+        store: { id: store.id, code: store.code, name: store.name, address: store.address, phone: store.phone, binNo: store.binNo, useVariants: store.useVariants, useSerials: store.useSerials, useUnitConversion: store.useUnitConversion, useSubCategories: store.useSubCategories, allowDue: store.allowDue, payMethodIds: shopMethodIds(store), shopType: store.shopType, district: store.district, thana: store.thana, setupPending: store.setupPending, smsBalance: store.smsBalance, companyId: store.companyId, companyName: store.company?.name, createdAt: store.createdAt },
         subscription: store.subscription,
         billing: {
           ...req.billing,
@@ -64,6 +65,7 @@ exports.getMeta = async (req, res, next) => {
         announcements: announcements.map(({ id, title, message, level, endDate }) => ({ id, title, message, level, endDate })),
         units,
         categories,
+        subCategories, // [{ id, name, categoryId }] – used only when store.useSubCategories
         brands,
         suppliers,
         paymentMethods,
@@ -111,6 +113,8 @@ exports.updateStore = async (req, res, next) => {
     // unit conversion (kg ↔ gram …): turning it on adds the core standard units the shop is missing (its own
     // units are not touched – the owner maps them in the unit list)
     if (b.useUnitConversion !== undefined) data.useUnitConversion = !!b.useUnitConversion;
+    // sub categories: turning it off only hides them – products keep theirs for when it is turned on again
+    if (b.useSubCategories !== undefined) data.useSubCategories = !!b.useSubCategories;
     // POS: sell on due or not, and the payment methods the shop takes
     if (b.allowDue !== undefined) data.allowDue = !!b.allowDue;
     if (b.payMethodIds !== undefined) data.payMethodIds = cleanMethodIds(b.payMethodIds);
@@ -123,7 +127,7 @@ exports.updateStore = async (req, res, next) => {
     return res.status(200).json({
       status: "success",
       message: "Shop details saved",
-      data: { name: store.name, address: store.address, phone: store.phone, binNo: store.binNo, useVariants: store.useVariants, useSerials: store.useSerials, useUnitConversion: store.useUnitConversion, allowDue: store.allowDue, payMethodIds: shopMethodIds(store), shopType: store.shopType, district: store.district, thana: store.thana },
+      data: { name: store.name, address: store.address, phone: store.phone, binNo: store.binNo, useVariants: store.useVariants, useSerials: store.useSerials, useUnitConversion: store.useUnitConversion, useSubCategories: store.useSubCategories, allowDue: store.allowDue, payMethodIds: shopMethodIds(store), shopType: store.shopType, district: store.district, thana: store.thana },
     });
   } catch (error) {
     logger.error(`Store update error: ${error.message}`);
@@ -379,8 +383,10 @@ exports.clearData = async (req, res, next) => {
       await tx.stockDetails.deleteMany({ where });
       await tx.stockSummary.deleteMany({ where });
       await tx.stock.deleteMany({ where });
+      await tx.productImage.deleteMany({ where });
       await tx.product.deleteMany({ where });
       await tx.unit.deleteMany({ where });
+      await tx.subCategory.deleteMany({ where });
       await tx.category.deleteMany({ where });
       await tx.brand.deleteMany({ where });
       await tx.supplier.deleteMany({ where });

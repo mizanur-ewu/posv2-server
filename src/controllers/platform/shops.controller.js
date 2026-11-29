@@ -62,6 +62,7 @@ const shopRow = (store, settings, stats, sales) => ({
   useVariants: store.useVariants,
   useSerials: store.useSerials,
   useUnitConversion: store.useUnitConversion,
+  useSubCategories: store.useSubCategories,
   createdAt: store.createdAt,
   owner: stats?.owner || null,
   users: stats?.users || 0,
@@ -339,7 +340,7 @@ exports.updateShopUser = async (req, res, next) => {
 const BUSINESS_MODELS = [
   "salesReturnDetails", "salesReturn", "customerPayment", "invoiceDetails", "salesInvoice", "salesOrderDetails", "salesOrder",
   "issueExpense", "productIssueDetails", "productIssue", "stockAdjustment", "discount", "supplierPayment", "stockDetails",
-  "stockSummary", "stock", "product", "unit", "category", "brand", "supplier", "expense", "expenseCategory", "staffDue",
+  "stockSummary", "stock", "productImage", "product", "unit", "subCategory", "category", "brand", "supplier", "expense", "expenseCategory", "staffDue",
   "customer", "route", "area", "notification", "counter", "serialNumber", "warrantyClaim", "cashClosing", "smsLog", "employee",
 ];
 

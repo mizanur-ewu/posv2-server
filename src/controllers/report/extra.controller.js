@@ -432,10 +432,10 @@ exports.getStockMovement = async (req, res, next) => {
 };
 
 /* ------------------------------------------------------------------ */
-/* 4. Sales by product / category / brand / cashier                    */
+/* 4. Sales by product / category / sub category / brand / cashier     */
 /* ------------------------------------------------------------------ */
 
-const GROUPS = ["product", "category", "brand", "cashier"];
+const GROUPS = ["product", "category", "subcategory", "brand", "cashier"];
 
 /**
  * Sales in the range grouped by product, category, brand or cashier (the user who recorded the sale).
@@ -453,13 +453,18 @@ exports.getSalesBy = async (req, res, next) => {
     const keyOf = (inv, d) => {
       if (group === "product") return d.productId;
       if (group === "category") return productField(L, d.productId, "categoryId") || "none";
+      if (group === "subcategory") return productField(L, d.productId, "subCategoryId") || "none";
       if (group === "brand") return productField(L, d.productId, "brandId") || "none";
       return inv.soldById;
     };
     const labelOf = (k) => {
       if (group === "product") return { name: L.pName(k), ...L.pInfo(k), productCode: L.products.get(k)?.code };
-      if (k === "none") return { name: group === "category" ? "No category" : "No brand", none: true };
+      if (k === "none") return { name: { category: "No category", subcategory: "No sub category" }[group] || "No brand", none: true };
       if (group === "category") return { name: L.categories.get(k)?.name || "—" };
+      if (group === "subcategory") {
+        const s = L.subCategories.get(k);
+        return { name: s?.name || "—", parentCategory: L.categories.get(s?.categoryId)?.name || null }; // its category, to tell same names apart
+      }
       if (group === "brand") return { name: L.brands.get(k)?.name || "—" };
       return { name: L.uName(k) };
     };

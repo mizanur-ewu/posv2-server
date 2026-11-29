@@ -35,6 +35,7 @@ const typeOptions = (k) => ({
   useVariants: !!SHOP_TYPES[k]?.useVariants,
   useSerials: !!SHOP_TYPES[k]?.useSerials,
   useUnitConversion: !!SHOP_TYPES[k]?.useUnitConversion,
+  useSubCategories: !!SHOP_TYPES[k]?.useSubCategories, // off for every kind: the owner turns it on when needed
 });
 
 /** Trimmed text or null, cut to `max` characters. */

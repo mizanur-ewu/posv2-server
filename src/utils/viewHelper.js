@@ -19,10 +19,11 @@ const safeUser = ({ password, phoneKey, isDemo, store, role, ...u }) => ({ ...u,
  */
 const loadLookups = async (client, storeId, { lots = false } = {}) => {
   const where = { storeId };
-  const [products, units, categories, brands, users, employees, customers, skus, discounts, paymentMethods, allLots] = await Promise.all([
+  const [products, units, categories, subCategories, brands, users, employees, customers, skus, discounts, paymentMethods, allLots] = await Promise.all([
     client.product.findMany({ where }),
     client.unit.findMany({ where, select: { id: true, name: true, code: true } }),
     client.category.findMany({ where, select: { id: true, name: true } }),
+    client.subCategory.findMany({ where, select: { id: true, name: true, categoryId: true } }),
     client.brand.findMany({ where, select: { id: true, name: true } }),
     client.user.findMany({ where, select: { id: true, name: true, roleId: true, phone: true, status: true } }),
     client.employee.findMany({ where }),
@@ -37,6 +38,7 @@ const loadLookups = async (client, storeId, { lots = false } = {}) => {
     products: indexBy(products),
     units: indexBy(units),
     categories: indexBy(categories),
+    subCategories: indexBy(subCategories),
     brands: indexBy(brands),
     users: indexBy(users),
     employees: indexBy(employees),
@@ -60,6 +62,7 @@ const loadLookups = async (client, storeId, { lots = false } = {}) => {
       unit: L.units.get(p?.unitId)?.name || "",
       unitCode: L.units.get(p?.unitId)?.code || null, // standard unit (unit conversion), e.g. kg
       category: L.categories.get(p?.categoryId)?.name || null,
+      subCategory: L.subCategories.get(p?.subCategoryId)?.name || null, // shown only while the shop option is on
       brand: L.brands.get(p?.brandId)?.name || null,
     };
   };
@@ -179,6 +182,7 @@ const invoiceViews = async (client, L, invoices, { withDetails = false } = {}) =
           productName: d.productName,
           unit: d.unit,
           category: d.category,
+          subCategory: d.subCategory,
           brand: d.brand,
           sku: d.sku,
           skuDiscount: d.skuDiscount,

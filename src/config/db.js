@@ -19,6 +19,7 @@ const toPlain = (value, key) => {
     return DATE_ONLY.has(key) ? value.toISOString().slice(0, 10) : value.toISOString();
   }
   if (Prisma.Decimal.isDecimal(value)) return value.toNumber();
+  if (value instanceof Uint8Array) return value; // Bytes columns (product photos) stay binary
   if (Array.isArray(value)) return value.map((v) => toPlain(v, key));
   if (typeof value === "object") {
     const out = {};

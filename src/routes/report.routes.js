@@ -33,7 +33,7 @@ router.get("/due", authenticateJWT, authorizePermission("reports"), getDueReport
 router.get("/customerStatement", authenticateJWT, authorizePermission("reports"), getCustomerStatement); // ?customerId=&from=&to=
 router.get("/supplierLedger", authenticateJWT, authorizePermission("reports"), getSupplierLedger); // ?supplierId=&from=&to=
 router.get("/stockMovement", authenticateJWT, authorizePermission("reports"), getStockMovement);
-router.get("/salesBy", authenticateJWT, authorizePermission("reports"), getSalesBy); // ?group=product|category|brand|cashier&channel=
+router.get("/salesBy", authenticateJWT, authorizePermission("reports"), getSalesBy); // ?group=product|category|subcategory|brand|cashier&channel=
 router.get("/deadStock", authenticateJWT, authorizePermission("reports"), getDeadStock); // ?days=60
 router.get("/purchases", authenticateJWT, authorizePermission("reports"), getPurchaseReport);
 router.get("/vat", authenticateJWT, authorizePermission("reports"), getVatReport);
