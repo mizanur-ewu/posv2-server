@@ -67,6 +67,27 @@ const allowedOrigins = (process.env.ALLOWED_ORIGINS || "")
   .filter(Boolean);
 app.use(cors(allowedOrigins.length ? { origin: allowedOrigins } : undefined));
 
+// Uploaded pictures (uploads/products, uploads/logo, uploads/user – see src/utils/uploads.js). Public on
+// purpose: an <img> can't send the sign-in token, and every file has a long random name. A changed picture
+// gets a new name, so a file can be cached for good. Served before the rate limiter (a product list loads
+// many photos) and only under the API base, so it works wherever the API is put behind a proxy.
+const { UPLOAD_ROOT, ensureUploadDirs } = require("./src/utils/uploads");
+ensureUploadDirs();
+app.use(
+  "/api/v1/uploads",
+  express.static(UPLOAD_ROOT, {
+    index: false,
+    dotfiles: "deny",
+    fallthrough: false, // a missing file is a plain 404, not the API's JSON error
+    maxAge: "365d",
+    immutable: true,
+    setHeaders: (res) => {
+      res.set("Cross-Origin-Resource-Policy", "cross-origin"); // the app runs on another address than the API
+      res.set("X-Content-Type-Options", "nosniff");
+    },
+  }),
+);
+
 // 3. Body Parser with Limit (stock entries / sales returns can carry many lines)
 app.use(express.json({ limit: "1mb" }));
 app.use(express.urlencoded({ extended: true, limit: "1mb" }));
@@ -95,7 +116,7 @@ app.use("/api/v1/auth/reset", authLimiter);
 
 // Logger middleware (passwords and photo data are never written to the log)
 app.use((req, res, next) => {
-  const { password, currentPassword, newPassword, code, image, ...body } = req.body || {};
+  const { password, currentPassword, newPassword, code, image, logo, photo, ...body } = req.body || {};
   logger.info(`${req.method} ${req.originalUrl}`, {
     body,
     query: req.query,

@@ -304,6 +304,7 @@ model Store {
   notes                String? // platform-only notes about this shop
   // shop options and SMS
   binNo                String? // VAT registration no (BIN), printed on receipts
+  logo                 String? // "/uploads/logo/<storeId>/<file>" (src/utils/uploads.js), shown in the app and on receipts
   useVariants          Boolean               @default(false) // products can have variants (size, colour …)
   useSerials           Boolean               @default(false) // products can track IMEI / serial numbers and warranty
   useUnitConversion    Boolean               @default(false) // buy / sell in other standard units of the same kind (kg ↔ gram, dozen ↔ pcs)
@@ -328,7 +329,6 @@ model Store {
   areas               Area[]
   routes              Route[]
   products            Product[]
-  productImages       ProductImage[]
   stocks              Stock[]
   stockDetails        StockDetails[]
   stockSummaries      StockSummary[]
@@ -404,6 +404,7 @@ model User {
   email             String?   @unique // stored lower case
   phone             String?
   phoneKey          String?   @unique // digits only, 880 prefix removed – used to log in
+  photo             String? // "/uploads/user/<storeId>/<file>" (src/utils/uploads.js)
   password          String
   loginWith         LoginWith @default(email)
   roleId            String
@@ -546,6 +547,7 @@ model Product {
   // variants: a parent (hasVariants) is a template with no stock; each variant is a product of its own
   parentId       String?
   variantName    String? // "Red / XL"
+  imagePath      String? // photo: "/uploads/products/<storeId>/<file>" (src/utils/uploads.js); variants show their parent's
   hasVariants    Boolean        @default(false)
   // IMEI / serial and warranty
   trackSerial    Boolean        @default(false) // one serial per unit, entered at stock entry, scanned at sale
@@ -560,7 +562,6 @@ model Product {
   category       Category?      @relation(fields: [categoryId], references: [id])
   subCategory    SubCategory?   @relation(fields: [subCategoryId], references: [id])
   brand          Brand?         @relation(fields: [brandId], references: [id])
-  image          ProductImage?
   store          Store          @relation(fields: [storeId, companyId], references: [id, companyId], onDelete: Cascade)
   lots           StockDetails[]
   skus           StockSummary[]
@@ -570,21 +571,6 @@ model Product {
   @@index([storeId, parentId])
 }
 
-// Product photo (one per product), compressed in the browser to about 5–15 KB. Kept apart from Product so
-// the product list stays small; served by GET /product/:id/image. Variants show their parent's photo.
-model ProductImage {
-  productId String   @id
-  data      Bytes
-  mime      String // image/webp | image/jpeg | image/png – read from the file's bytes, not from what the browser said
-  size      Int
-  storeId   String
-  companyId String
-  updatedAt DateTime @updatedAt
-  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
-  store     Store    @relation(fields: [storeId, companyId], references: [id, companyId], onDelete: Cascade)
-
-  @@index([storeId])
-}
 
 // Stock entry header (one supplier receipt)
 model Stock {

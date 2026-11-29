@@ -6,6 +6,7 @@ const { r2, r3, tenant, ctxOf } = require("../utils/helperFunction");
 const { stockTransaction, nextCounter } = require("../utils/stock/stockWork");
 const { createStock } = require("../utils/stock/stockEntry");
 const { standardUnit } = require("../utils/units");
+const { imageFromBody, withUpload } = require("../utils/uploads");
 
 /* ---------------- products ---------------- */
 
@@ -26,7 +27,6 @@ exports.getAllProduct = async (req, res, next) => {
           subCategory: { select: { name: true } },
           brand: { select: { name: true } },
           unit: { select: { name: true, code: true } },
-          image: { select: { updatedAt: true } }, // only whether there is a photo, not the photo
         },
       }),
       prisma.stockSummary.findMany({
@@ -36,10 +36,10 @@ exports.getAllProduct = async (req, res, next) => {
       prisma.serialNumber.groupBy({ by: ["productId"], where: { ...where, status: "in_stock" }, _count: { _all: true } }),
     ]);
     const serialCount = new Map(serials.map((s) => [s.productId, s._count._all]));
-    // photo path (relative to the API base); a variant shows its parent's photo
-    const imageOf = new Map(products.filter((p) => p.image).map((p) => [p.id, imagePath(p.id, p.image.updatedAt)]));
+    // photo path (relative to the API base: /uploads/products/…); a variant shows its parent's photo
+    const imageOf = new Map(products.filter((p) => p.imagePath).map((p) => [p.id, p.imagePath]));
 
-    const rows = products.map(({ category, subCategory, brand, unit, image, ...p }) => {
+    const rows = products.map(({ category, subCategory, brand, unit, imagePath, ...p }) => {
       const own = skus.filter((s) => s.productId === p.id);
       return {
         ...p,
@@ -84,72 +84,6 @@ const checkBarcode = async (storeId, barcode, exceptIds = []) => {
     select: { id: true },
   });
   if (used) throw apiError.conflict(`Barcode ${barcode} is already used by another product`);
-};
-
-/* ---------------- product photo ---------------- */
-// The browser makes the photo small (about 5–15 KB) before it is sent; a little room is left above that.
-const MAX_IMAGE_BYTES = 20 * 1024;
-
-const imagePath = (productId, at) => `/product/${productId}/image?v=${new Date(at).getTime()}`;
-
-/** The file type from its first bytes (what the browser said is not trusted). */
-const sniffImage = (b) => {
-  if (b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "image/jpeg";
-  if (b.length > 8 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png";
-  if (b.length > 12 && b.toString("ascii", 0, 4) === "RIFF" && b.toString("ascii", 8, 12) === "WEBP") return "image/webp";
-  return null;
-};
-
-/**
- * `image` in the body: undefined = leave the photo as it is, null / "" = remove it,
- * "data:image/…;base64,…" = the new photo. Returns undefined, null or { data, mime, size }.
- */
-const imageFromBody = (v) => {
-  if (v === undefined) return undefined;
-  if (v === null || v === "") return null;
-  const m = /^data:image\/[\w.+-]+;base64,([A-Za-z0-9+/=]+)$/.exec(String(v));
-  const data = m ? Buffer.from(m[1], "base64") : null;
-  const mime = data && data.length ? sniffImage(data) : null;
-  if (!mime) throw apiError.badRequest("The photo could not be read. Pick a JPG, PNG or WEBP picture.");
-  if (data.length > MAX_IMAGE_BYTES) {
-    throw apiError.badRequest(`The photo is too big (${Math.ceil(data.length / 1024)} KB, at most 15 KB). Pick it again so it is made smaller.`);
-  }
-  return { data, mime, size: data.length };
-};
-
-/** Save or remove a product's photo inside a transaction (`img` from imageFromBody). */
-const saveImage = async (tx, req, productId, img) => {
-  if (img === undefined) return;
-  if (img === null) {
-    await tx.productImage.deleteMany({ where: { productId, storeId: req.storeId } });
-    return;
-  }
-  await tx.productImage.upsert({
-    where: { productId },
-    create: { productId, ...tenant(req), ...img },
-    update: img,
-  });
-};
-
-/**
- * The photo itself. Public (an <img> can't send the sign-in token): the product id is a long random id,
- * and the photo is only what the shop shows on screen. The ?v= in the path changes with every new photo,
- * so browsers may keep it for a long time.
- */
-exports.getProductImage = async (req, res, next) => {
-  try {
-    const img = await prisma.productImage.findUnique({ where: { productId: String(req.params.id) }, select: { data: true, mime: true } });
-    if (!img) throw apiError.notFound("No photo");
-    res.set({
-      "Content-Type": img.mime,
-      "Cache-Control": "public, max-age=31536000, immutable",
-      "Cross-Origin-Resource-Policy": "cross-origin", // the app runs on another address than the API
-      "X-Content-Type-Options": "nosniff",
-    });
-    return res.status(200).send(Buffer.from(img.data));
-  } catch (error) {
-    next(error);
-  }
 };
 
 /**
@@ -241,7 +175,7 @@ const checkVariantList = async (storeId, list, exceptIds) => {
 exports.createProduct = async (req, res, next) => {
   try {
     const clean = await productFields(req);
-    const image = imageFromBody(req.body.image);
+    const image = imageFromBody(req.body.image, "products");
     const variants = Array.isArray(req.body.variants) ? req.body.variants : [];
     const store = await prisma.store.findUnique({ where: { id: req.storeId }, select: { useVariants: true, useSerials: true } });
     if (variants.length && !store.useVariants) throw apiError.badRequest("Turn on product variants in Settings first");
@@ -257,13 +191,13 @@ exports.createProduct = async (req, res, next) => {
       if (v.initialStock > 0 && !(v.sellingPrice > 0)) throw apiError.badRequest(`${v.variantName}: enter a selling price for the opening stock`);
     });
 
-    const product = await stockTransaction(ctxOf(req), async (work) => {
+    // the photo file is written first; if saving the product fails it is deleted again
+    const product = await withUpload("products", req.storeId, image || undefined, null, (imagePath) => stockTransaction(ctxOf(req), async (work) => {
       const n = await nextCounter(work.tx, work.ctx, "PRD");
       const code = `P${String(n).padStart(3, "0")}`;
       const created = await work.tx.product.create({
-        data: { ...tenant(req), ...clean, ...(vList.length ? { hasVariants: true, barcode: null } : {}), code, createdById: req.user.id },
+        data: { ...tenant(req), ...clean, ...(vList.length ? { hasVariants: true, barcode: null } : {}), ...(imagePath ? { imagePath } : {}), code, createdById: req.user.id },
       });
-      if (image) await saveImage(work.tx, req, created.id, image);
       const opening = [];
       if (!vList.length && quantity > 0) {
         opening.push({ productId: created.id, quantity, purchasePrice: created.purchasePrice, sellingPrice: created.sellingPrice, vatPercent: created.vatPercent });
@@ -289,7 +223,7 @@ exports.createProduct = async (req, res, next) => {
       }
       if (opening.length) await createStock(work, { date: dayjs(), remark: "Opening stock", lines: opening });
       return created;
-    });
+    }));
 
     return res.status(201).json({ status: "success", message: vList.length ? `Product created with ${vList.length} variants` : "Product created", data: product });
   } catch (error) {
@@ -315,7 +249,7 @@ exports.updateProduct = async (req, res, next) => {
     if (!existing) throw apiError.notFound("Product not found");
     if (existing.parentId) throw apiError.badRequest("Edit a variant from its main product");
     const clean = await productFields(req, existing);
-    const image = imageFromBody(req.body.image);
+    const image = imageFromBody(req.body.image, "products");
     const kids = existing.hasVariants ? await prisma.product.findMany({ where: { storeId: req.storeId, parentId: id }, orderBy: { code: "asc" } }) : [];
     const family = [id, ...kids.map((k) => k.id)];
 
@@ -350,11 +284,12 @@ exports.updateProduct = async (req, res, next) => {
       await checkVariantList(req.storeId, [...vList, ...keepNames], family);
     }
 
-    const product = await prisma.$transaction(async (tx) => {
+    // a new photo replaces the old file (deleted once the product is saved); null removes the photo
+    const product = await withUpload("products", req.storeId, image, existing.imagePath, (imagePath) => prisma.$transaction(async (tx) => {
       const isParent = existing.hasVariants || vList.length > 0;
-      const saved = await tx.product.update({ where: { id }, data: { ...clean, ...(isParent ? { hasVariants: true, barcode: null } : {}) } });
+      const photo = imagePath === undefined ? {} : { imagePath };
+      const saved = await tx.product.update({ where: { id }, data: { ...clean, ...photo, ...(isParent ? { hasVariants: true, barcode: null } : {}) } });
       if (kids.length) await tx.product.updateMany({ where: { storeId: req.storeId, parentId: id }, data: shared(clean) });
-      await saveImage(tx, req, id, image); // removing the photo deletes it from the server
       let n = kids.length;
       for (const v of vList) {
         if (v.id) {
@@ -369,7 +304,7 @@ exports.updateProduct = async (req, res, next) => {
         }
       }
       return saved;
-    });
+    }));
     return res.status(200).json({ status: "success", message: "Product updated", data: product });
   } catch (error) {
     logger.error(`Product update error: ${error.message}`);

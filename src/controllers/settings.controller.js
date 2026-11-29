@@ -12,6 +12,7 @@ const { isShopType, cleanText } = require("../utils/shopTypes");
 const { shopMethodIds, cleanMethodIds } = require("../utils/stock/constants");
 const { addCoreUnits } = require("../utils/units");
 const { safeUser } = require("../utils/viewHelper");
+const { imageFromBody, withUpload, removeStoreUploads } = require("../utils/uploads");
 
 const checkPassword = (pw) => {
   if (String(pw || "").length < 6) throw apiError.badRequest("Password must be at least 6 characters");
@@ -52,7 +53,7 @@ exports.getMeta = async (req, res, next) => {
     return res.status(200).json({
       status: "success",
       data: {
-        store: { id: store.id, code: store.code, name: store.name, address: store.address, phone: store.phone, binNo: store.binNo, useVariants: store.useVariants, useSerials: store.useSerials, useUnitConversion: store.useUnitConversion, useSubCategories: store.useSubCategories, allowDue: store.allowDue, payMethodIds: shopMethodIds(store), shopType: store.shopType, district: store.district, thana: store.thana, setupPending: store.setupPending, smsBalance: store.smsBalance, companyId: store.companyId, companyName: store.company?.name, createdAt: store.createdAt },
+        store: { id: store.id, code: store.code, name: store.name, logo: store.logo, address: store.address, phone: store.phone, binNo: store.binNo, useVariants: store.useVariants, useSerials: store.useSerials, useUnitConversion: store.useUnitConversion, useSubCategories: store.useSubCategories, allowDue: store.allowDue, payMethodIds: shopMethodIds(store), shopType: store.shopType, district: store.district, thana: store.thana, setupPending: store.setupPending, smsBalance: store.smsBalance, companyId: store.companyId, companyName: store.company?.name, createdAt: store.createdAt },
         subscription: store.subscription,
         billing: {
           ...req.billing,
@@ -118,16 +119,20 @@ exports.updateStore = async (req, res, next) => {
     // POS: sell on due or not, and the payment methods the shop takes
     if (b.allowDue !== undefined) data.allowDue = !!b.allowDue;
     if (b.payMethodIds !== undefined) data.payMethodIds = cleanMethodIds(b.payMethodIds);
-    const store = await prisma.$transaction(async (tx) => {
-      const before = await tx.store.findUnique({ where: { id: req.storeId }, select: { useUnitConversion: true } });
-      const s = await tx.store.update({ where: { id: req.storeId }, data });
-      if (s.useUnitConversion && !before.useUnitConversion) await addCoreUnits(tx, tenant(req));
-      return s;
-    });
+    // logo: a new picture (data: URL) replaces the old file, null removes it, absent keeps it
+    const logo = imageFromBody(b.logo, "logo");
+    const before = await prisma.store.findUnique({ where: { id: req.storeId }, select: { useUnitConversion: true, logo: true } });
+    const store = await withUpload("logo", req.storeId, logo, before.logo, (logoPath) =>
+      prisma.$transaction(async (tx) => {
+        const s = await tx.store.update({ where: { id: req.storeId }, data: { ...data, ...(logoPath === undefined ? {} : { logo: logoPath }) } });
+        if (s.useUnitConversion && !before.useUnitConversion) await addCoreUnits(tx, tenant(req));
+        return s;
+      }),
+    );
     return res.status(200).json({
       status: "success",
       message: "Shop details saved",
-      data: { name: store.name, address: store.address, phone: store.phone, binNo: store.binNo, useVariants: store.useVariants, useSerials: store.useSerials, useUnitConversion: store.useUnitConversion, useSubCategories: store.useSubCategories, allowDue: store.allowDue, payMethodIds: shopMethodIds(store), shopType: store.shopType, district: store.district, thana: store.thana },
+      data: { name: store.name, logo: store.logo, address: store.address, phone: store.phone, binNo: store.binNo, useVariants: store.useVariants, useSerials: store.useSerials, useUnitConversion: store.useUnitConversion, useSubCategories: store.useSubCategories, allowDue: store.allowDue, payMethodIds: shopMethodIds(store), shopType: store.shopType, district: store.district, thana: store.thana },
     });
   } catch (error) {
     logger.error(`Store update error: ${error.message}`);
@@ -302,16 +307,21 @@ exports.createUser = async (req, res, next) => {
     await checkUnique(prisma, clean);
     checkPassword(req.body.password);
     if (req.body.status !== "inactive") await checkUserLimit(prisma, req.storeId);
-    const user = await prisma.user.create({
-      data: {
-        ...tenant(req),
-        ...clean,
-        loginWith: clean.email ? "email" : "phone",
-        roleId: req.body.roleId,
-        status: req.body.status === "inactive" ? "inactive" : "active",
-        password: await bcrypt.hash(String(req.body.password), 10),
-      },
-    });
+    const photo = imageFromBody(req.body.photo, "user");
+    const password = await bcrypt.hash(String(req.body.password), 10);
+    const user = await withUpload("user", req.storeId, photo || undefined, null, (photoPath) =>
+      prisma.user.create({
+        data: {
+          ...tenant(req),
+          ...clean,
+          ...(photoPath ? { photo: photoPath } : {}),
+          loginWith: clean.email ? "email" : "phone",
+          roleId: req.body.roleId,
+          status: req.body.status === "inactive" ? "inactive" : "active",
+          password,
+        },
+      }),
+    );
     return res.status(201).json({ status: "success", message: `${user.name} can now log in`, data: safeUser(user) });
   } catch (error) {
     logger.error(`User creation error: ${error.message}`);
@@ -342,15 +352,16 @@ exports.updateUser = async (req, res, next) => {
       data.password = await bcrypt.hash(String(req.body.password), 10);
       data.passwordChangedAt = dayjs().toISOString();
     }
-    const user = await prisma.$transaction(async (tx) => {
-      const saved = await tx.user.update({ where: { id }, data });
+    const photo = imageFromBody(req.body.photo, "user");
+    const user = await withUpload("user", req.storeId, photo, u.photo, (photoPath) => prisma.$transaction(async (tx) => {
+      const saved = await tx.user.update({ where: { id }, data: { ...data, ...(photoPath === undefined ? {} : { photo: photoPath }) } });
       // keep the linked SR's name and phone in step
       const linked = await tx.employee.findMany({ where: { storeId: req.storeId, userId: id } });
       for (const e of linked) {
         await tx.employee.update({ where: { id: e.id }, data: { name: saved.name, phone: saved.phone || e.phone } });
       }
       return saved;
-    });
+    }));
     return res.status(200).json({ status: "success", message: `${user.name} updated`, data: safeUser(user) });
   } catch (error) {
     logger.error(`User update error: ${error.message}`);
@@ -383,7 +394,6 @@ exports.clearData = async (req, res, next) => {
       await tx.stockDetails.deleteMany({ where });
       await tx.stockSummary.deleteMany({ where });
       await tx.stock.deleteMany({ where });
-      await tx.productImage.deleteMany({ where });
       await tx.product.deleteMany({ where });
       await tx.unit.deleteMany({ where });
       await tx.subCategory.deleteMany({ where });
@@ -401,6 +411,7 @@ exports.clearData = async (req, res, next) => {
       // SRs who log in are accounts, not data: keep their employee record so the login keeps working
       await tx.employee.deleteMany({ where: { ...where, userId: null } });
     });
+    await removeStoreUploads(req.storeId, ["products"]); // the product photos went with the products; logo and user photos stay
     logger.info(`All data cleared for store ${req.storeCode} by ${req.user.id}`);
     return res.status(200).json({ status: "success", message: "All data has been cleared", data: null });
   } catch (error) {

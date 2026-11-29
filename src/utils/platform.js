@@ -6,6 +6,7 @@ const { logger } = require("./logger");
 const { defaultRoles } = require("./permissions");
 const { normEmail, normPhone, toDate } = require("./helperFunction");
 const { isShopType, typeOptions, cleanText } = require("./shopTypes");
+const { withUpload } = require("./uploads");
 
 /* ---------------- platform settings (one row, cached a minute) ---------------- */
 let cache = { at: 0, value: null };
@@ -201,6 +202,20 @@ const createShop = async (tx, { businessName, shopName, code, modules, planId, t
   return { company, store, user };
 };
 
+/**
+ * The logo picked when the shop was made (`img` from imageFromBody, checked before the shop was created).
+ * Saved once the shop exists, as its folder is named after the shop. A failure here doesn't undo the shop:
+ * the owner can add the logo later in Settings.
+ */
+const saveShopLogo = async (storeId, img) => {
+  if (!img) return;
+  try {
+    await withUpload("logo", storeId, img, null, (logo) => prisma.store.update({ where: { id: storeId }, data: { logo } }));
+  } catch (e) {
+    logger.warn(`Logo of new shop ${storeId} not saved: ${e.message}`);
+  }
+};
+
 /* ---------------- user limit of the plan ---------------- */
 /** Throws when the shop's plan has no room for one more active user. */
 const checkUserLimit = async (client, storeId) => {
@@ -213,4 +228,4 @@ const checkUserLimit = async (client, storeId) => {
   }
 };
 
-module.exports = { getPlatformSettings, clearSettingsCache, billingOf, audit, loginTaken, makeShopCode, createShop, checkUserLimit, ensureStarter, STARTER_UNITS };
+module.exports = { getPlatformSettings, clearSettingsCache, billingOf, audit, loginTaken, makeShopCode, createShop, saveShopLogo, checkUserLimit, ensureStarter, STARTER_UNITS };

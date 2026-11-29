@@ -7,7 +7,8 @@ const { prisma } = require("../config/db");
 const apiError = require("../utils/apiError");
 const { normPhone, normEmail } = require("../utils/helperFunction");
 const { safeUser } = require("../utils/viewHelper");
-const { getPlatformSettings, createShop, audit } = require("../utils/platform");
+const { getPlatformSettings, createShop, saveShopLogo, audit } = require("../utils/platform");
+const { imageFromBody } = require("../utils/uploads");
 const { queueSms } = require("../services/sms/sms");
 
 /** Find a shop user by email (has "@") or by phone (digits; +880 / 880 match the local 01… form). */
@@ -100,7 +101,7 @@ exports.getPublicInfo = async (req, res, next) => {
 
 /**
  * Self sign-up: a new business opens its own shop on a free trial and is signed in as its admin.
- * Body: { businessName, ownerName, phone, email, password, modules, shopType, district, thana }
+ * Body: { businessName, ownerName, phone, email, password, modules, shopType, district, thana, logo (data: URL, optional) }
  */
 exports.signup = async (req, res, next) => {
   try {
@@ -109,6 +110,7 @@ exports.signup = async (req, res, next) => {
     const { businessName, ownerName, phone, email, password, modules, address, shopType, district, thana } = req.body;
     if (!String(businessName || "").trim()) throw apiError.badRequest("Enter your shop or business name");
     if (!phone) throw apiError.badRequest("Enter your mobile number");
+    const logo = imageFromBody(req.body.logo, "logo") || null; // checked before the shop is made
 
     // the plan that gives what they picked (shop / dealer / both); the default sign-up plan when none does
     const match = await prisma.plan.findFirst({ where: { active: true, modules: modules || "both" }, orderBy: { sortOrder: "asc" } });
@@ -129,6 +131,7 @@ exports.signup = async (req, res, next) => {
         owner: { name: ownerName, email, phone, password },
       }),
     );
+    await saveShopLogo(store.id, logo);
     await audit(null, "shop.signup", { store, detail: `${user.name} · ${user.email || user.phone}` });
     logger.info(`New shop signed up: ${store.code}`);
     return res.status(201).json({

@@ -6,7 +6,8 @@ const { prisma } = require("../../config/db");
 const apiError = require("../../utils/apiError");
 const { r2, toDate, normEmail, normPhone } = require("../../utils/helperFunction");
 const { safeUser } = require("../../utils/viewHelper");
-const { getPlatformSettings, billingOf, audit, createShop, loginTaken } = require("../../utils/platform");
+const { getPlatformSettings, billingOf, audit, createShop, saveShopLogo, loginTaken } = require("../../utils/platform");
+const { imageFromBody, withUpload, removeUploads, removeStoreUploads } = require("../../utils/uploads");
 const { signShopToken } = require("../auth.controller");
 const { isShopType, cleanText, typeOptions } = require("../../utils/shopTypes");
 const { defaultRoles } = require("../../utils/permissions");
@@ -52,6 +53,7 @@ const shopRow = (store, settings, stats, sales) => ({
   paidUntil: store.paidUntil,
   address: store.address,
   phone: store.phone,
+  logo: store.logo,
   shopType: store.shopType,
   district: store.district,
   thana: store.thana,
@@ -151,12 +153,13 @@ const startDates = (b, settings) => {
 
 /**
  * New shop with its owner login.
- * Body: { businessName, shopName, code, modules, planId, address, phone, shopType, district, thana, notes, billing: {mode, trialDays, paidUntil}, owner: {name, email, phone, password} }
+ * Body: { businessName, shopName, code, modules, planId, address, phone, shopType, district, thana, notes, logo (data: URL), billing: {mode, trialDays, paidUntil}, owner: {name, email, phone, password} }
  */
 exports.createShop = async (req, res, next) => {
   try {
     const settings = await getPlatformSettings();
     const b = req.body;
+    const logo = imageFromBody(b.logo, "logo") || null; // checked before the shop is made
     const { store, user } = await prisma.$transaction((tx) =>
       createShop(tx, {
         businessName: b.businessName,
@@ -176,6 +179,7 @@ exports.createShop = async (req, res, next) => {
       }),
     );
     if (b.notes) await prisma.store.update({ where: { id: store.id }, data: { notes: b.notes } });
+    await saveShopLogo(store.id, logo);
     await audit(req.platformUser, "shop.create", { store, detail: `Owner ${user.name} (${user.email || user.phone})` });
     return res.status(201).json({ status: "success", message: `${store.name} is ready. ${user.name} can sign in now.`, data: { id: store.id, code: store.code } });
   } catch (error) {
@@ -216,13 +220,16 @@ exports.updateShop = async (req, res, next) => {
       if (!["pos", "dealer", "both"].includes(b.modules)) throw apiError.badRequest("Select the modules");
       data.subscription = b.modules;
     }
-    await prisma.$transaction(async (tx) => {
-      await tx.store.update({ where: { id: store.id }, data });
-      if (b.companyName !== undefined && String(b.companyName).trim()) {
-        await tx.company.update({ where: { id: store.companyId }, data: { name: String(b.companyName).trim() } });
-      }
-    });
-    const changes = Object.keys(data).concat(b.companyName ? ["companyName"] : []).join(", ");
+    const logo = imageFromBody(b.logo, "logo"); // new picture / null = remove / absent = keep
+    await withUpload("logo", store.id, logo, store.logo, (logoPath) =>
+      prisma.$transaction(async (tx) => {
+        await tx.store.update({ where: { id: store.id }, data: { ...data, ...(logoPath === undefined ? {} : { logo: logoPath }) } });
+        if (b.companyName !== undefined && String(b.companyName).trim()) {
+          await tx.company.update({ where: { id: store.companyId }, data: { name: String(b.companyName).trim() } });
+        }
+      }),
+    );
+    const changes = Object.keys(data).concat(logo !== undefined ? ["logo"] : [], b.companyName ? ["companyName"] : []).join(", ");
     await audit(req.platformUser, "shop.update", { store, detail: changes });
     return res.status(200).json({ status: "success", message: "Shop updated", data: null });
   } catch (error) {
@@ -340,7 +347,7 @@ exports.updateShopUser = async (req, res, next) => {
 const BUSINESS_MODELS = [
   "salesReturnDetails", "salesReturn", "customerPayment", "invoiceDetails", "salesInvoice", "salesOrderDetails", "salesOrder",
   "issueExpense", "productIssueDetails", "productIssue", "stockAdjustment", "discount", "supplierPayment", "stockDetails",
-  "stockSummary", "stock", "productImage", "product", "unit", "subCategory", "category", "brand", "supplier", "expense", "expenseCategory", "staffDue",
+  "stockSummary", "stock", "product", "unit", "subCategory", "category", "brand", "supplier", "expense", "expenseCategory", "staffDue",
   "customer", "route", "area", "notification", "counter", "serialNumber", "warrantyClaim", "cashClosing", "smsLog", "employee",
 ];
 
@@ -377,6 +384,7 @@ exports.deleteShop = async (req, res, next) => {
       },
       { timeout: 120000, maxWait: 20000 },
     );
+    await removeStoreUploads(store.id); // its product photos, logo and user photos
     await audit(req.platformUser, "shop.delete", { store });
     logger.info(`Shop ${store.code} deleted by platform user ${req.platformUser.id}`);
     return res.status(200).json({ status: "success", message: `${store.name} and all its data were deleted`, data: null });
@@ -403,11 +411,13 @@ exports.resetShopData = async (req, res, next) => {
     });
     if (!owner) throw apiError.badRequest("This shop has no active admin to keep. Delete the whole shop instead.");
 
+    const goneUserPhotos = [];
     await prisma.$transaction(
       async (tx) => {
         const where = { storeId: store.id };
         for (const m of BUSINESS_MODELS) await tx[m].deleteMany({ where });
-        const others = await tx.user.findMany({ where: { ...where, id: { not: owner.id } }, select: { id: true } });
+        const others = await tx.user.findMany({ where: { ...where, id: { not: owner.id } }, select: { id: true, photo: true } });
+        goneUserPhotos.push(...others.map((u) => u.photo).filter(Boolean));
         if (others.length) {
           await tx.passwordReset.deleteMany({ where: { userId: { in: others.map((u) => u.id) } } });
           await tx.user.deleteMany({ where: { id: { in: others.map((u) => u.id) } } });
@@ -423,6 +433,9 @@ exports.resetShopData = async (req, res, next) => {
       },
       { timeout: 120000, maxWait: 20000 },
     );
+    // product photos go with the products, and the photos of the users that were removed; logo and owner stay
+    await removeStoreUploads(store.id, ["products"]);
+    await removeUploads(goneUserPhotos);
     await audit(req.platformUser, "shop.reset", { store, detail: `kept owner ${owner.name}` });
     logger.info(`Shop ${store.code} data wiped by platform user ${req.platformUser.id}`);
     return res.status(200).json({ status: "success", message: `${store.name}: data deleted. ${owner.name} can sign in and set the shop up again.`, data: null });
