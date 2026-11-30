@@ -7,9 +7,11 @@ const { prisma } = require("../config/db");
 const apiError = require("../utils/apiError");
 const { normPhone, normEmail } = require("../utils/helperFunction");
 const { safeUser } = require("../utils/viewHelper");
-const { getPlatformSettings, createShop, saveShopLogo, audit } = require("../utils/platform");
+const { getPlatformSettings, createShop, saveShopLogo, audit, billingOf } = require("../utils/platform");
 const { imageFromBody } = require("../utils/uploads");
 const { queueSms } = require("../services/sms/sms");
+const { ownerShops, ownerLoginRow } = require("../utils/owners");
+const { r2 } = require("../utils/helperFunction");
 
 /** Find a shop user by email (has "@") or by phone (digits; +880 / 880 match the local 01… form). */
 const findByLogin = async (identifier) => {
@@ -46,6 +48,25 @@ exports.login = async (req, res, next) => {
     if (user) {
       if (!(await bcrypt.compare(String(password || ""), user.password))) throw wrong();
       if (user.status === "inactive") throw apiError.unauthorized("This user is inactive. Ask your admin to activate it.");
+
+      // an owner with several shops: signed in to a shop that is open, then picks the shop on the cards page
+      if (user.isOwner) {
+        const shops = await ownerShops(prisma, user.companyId);
+        if (shops.length > 1) {
+          const open = shops.find((s) => s.store.id === user.storeId && s.store.status !== "suspended") || shops.find((s) => s.store.status !== "suspended");
+          if (open) {
+            const inShop = open.userId === user.id ? user : await prisma.user.findUnique({ where: { id: open.userId } });
+            const updated = await prisma.user.update({ where: { id: user.id }, data: { lastLoginAt: dayjs().toISOString() } });
+            logger.info(`Owner login: ${user.email || user.phone} (${shops.length} shops)`);
+            return res.status(200).json({
+              status: "success",
+              message: "Login successful",
+              data: { kind: "shop", user: safeUser(open.userId === user.id ? updated : inShop), accessToken: signShopToken(inShop), pickShop: true },
+            });
+          }
+        }
+      }
+
       const [store, employee, settings] = await Promise.all([
         prisma.store.findUnique({ where: { id: user.storeId }, select: { status: true, suspendReason: true } }),
         prisma.employee.findFirst({ where: { storeId: user.storeId, userId: user.id }, select: { status: true } }),
@@ -213,7 +234,9 @@ exports.changePassword = async (req, res, next) => {
     if (!currentPassword || !newPassword) throw apiError.badRequest("All fields are required");
     if (String(newPassword).length < 6) throw apiError.badRequest("Password must be at least 6 characters");
 
-    const user = await prisma.user.findUnique({ where: { id: req.user.id }, select: { id: true, password: true } });
+    // an owner signs in with the login of their main shop, whichever shop they are in now
+    const me = await prisma.user.findUnique({ where: { id: req.user.id }, select: { id: true, password: true, isOwner: true, companyId: true } });
+    const user = (me.isOwner && (await ownerLoginRow(prisma, me.companyId))) || me;
     if (!(await bcrypt.compare(String(currentPassword), user.password))) throw apiError.badRequest("Current password is wrong");
     if (currentPassword === newPassword) throw apiError.badRequest("The new password is the same as the current one");
 
@@ -225,6 +248,72 @@ exports.changePassword = async (req, res, next) => {
     return res.status(200).json({ status: "success", message: "Password changed successfully", data: null });
   } catch (error) {
     logger.error(`Change password error: ${error.message}`);
+    next(error);
+  }
+};
+
+/* ---------------- owners with several shops ---------------- */
+const ownerOnly = (req) => {
+  if (!req.user.isOwner) throw apiError.forbidden("Only the business owner can switch shops");
+};
+
+/**
+ * The owner's shops for the shop cards: name, category, place, logo, billing state and today's sales.
+ * `current` marks the shop this session is in.
+ */
+exports.getMyShops = async (req, res, next) => {
+  try {
+    ownerOnly(req);
+    const [shops, settings] = await Promise.all([ownerShops(prisma, req.companyId), getPlatformSettings()]);
+    const ids = shops.map((s) => s.store.id);
+    const sales = await prisma.salesInvoice.groupBy({
+      by: ["storeId"],
+      where: { storeId: { in: ids }, soldDate: { gte: dayjs().startOf("day").toDate() } },
+      _sum: { totalAmount: true, returnedAmount: true },
+      _count: { _all: true },
+    });
+    const S = new Map(sales.map((r) => [r.storeId, r]));
+    const data = shops.map(({ store, main }) => {
+      const s = S.get(store.id);
+      return {
+        id: store.id,
+        code: store.code,
+        name: store.name,
+        shopType: store.shopType,
+        address: store.address,
+        district: store.district,
+        thana: store.thana,
+        logo: store.logo,
+        modules: store.subscription,
+        billing: billingOf(store, settings),
+        main,
+        current: store.id === req.storeId,
+        salesToday: s ? r2(Number(s._sum.totalAmount || 0) - Number(s._sum.returnedAmount || 0)) : 0,
+        invoicesToday: s?._count._all || 0,
+      };
+    });
+    return res.status(200).json({ status: "success", data });
+  } catch (error) {
+    logger.error(`My shops error: ${error.message}`);
+    next(error);
+  }
+};
+
+/** The owner opens another of their shops: { storeId } → a token for their row in that shop. */
+exports.switchShop = async (req, res, next) => {
+  try {
+    ownerOnly(req);
+    const shop = (await ownerShops(prisma, req.companyId)).find((s) => s.store.id === req.body.storeId);
+    if (!shop) throw apiError.notFound("Shop not found");
+    if (shop.store.status === "suspended" && !req.impersonator) {
+      throw apiError.forbidden(`This shop is suspended${shop.store.suspendReason ? `: ${shop.store.suspendReason}` : ""}. Contact support to open it again.`);
+    }
+    const user = await prisma.user.findUnique({ where: { id: shop.userId } });
+    // a platform person who opened the owner's shop stays in that (short) session
+    const token = req.impersonator ? signShopToken(user, { imp: req.impersonator.id, impName: req.impersonator.name }, "4h") : signShopToken(user);
+    return res.status(200).json({ status: "success", message: `Opened ${shop.store.name}`, data: { accessToken: token, shop: { id: shop.store.id, name: shop.store.name, code: shop.store.code } } });
+  } catch (error) {
+    logger.error(`Switch shop error: ${error.message}`);
     next(error);
   }
 };

@@ -7,7 +7,7 @@ const basePrisma = new PrismaClient({
 });
 
 /** Date only columns – returned as "YYYY-MM-DD" (every other date is an ISO string). */
-const DATE_ONLY = new Set(["date", "expiryDate", "startDate", "endDate", "trialEndsAt", "paidUntil", "periodFrom", "periodTo", "warrantyUntil", "receivedDate", "deliveredDate"]);
+const DATE_ONLY = new Set(["date", "expiryDate", "startDate", "endDate", "trialEndsAt", "paidUntil", "periodFrom", "periodTo", "warrantyUntil", "receivedDate", "deliveredDate", "openingDate"]);
 
 /**
  * Prisma returns Decimal objects and Date objects. The API and the stock engine work with

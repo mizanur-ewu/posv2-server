@@ -410,6 +410,9 @@ model User {
   roleId            String
   status            Status    @default(active)
   isDemo            Boolean   @default(false)
+  // the business owner: one row in each of the owner's shops (same company). Only the row in the owner's
+  // main shop has the email / phone to sign in with; the others are opened from the shop picker.
+  isOwner           Boolean   @default(false)
   lastLoginAt       DateTime?
   passwordChangedAt DateTime?
   storeId           String
@@ -491,6 +494,9 @@ model Supplier {
   email     String?
   address   String?
   status    Status   @default(active)
+  // what the shop owed the supplier before using the app (negative = advance paid), as of openingDate
+  openingDue  Decimal   @default(0) @db.Decimal(14, 2)
+  openingDate DateTime? @db.Date
   storeId   String
   companyId String
   createdAt DateTime @default(now())

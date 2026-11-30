@@ -11,7 +11,8 @@ const { invoiceDeleteBlockReason } = require("./stock/sales");
 const discountLabel = (d) => (d.mode === "percentage" ? `${d.value}% off` : `৳${d.perUnit} off`);
 
 /** A user without the password – the only shape the UI ever gets. */
-const safeUser = ({ password, phoneKey, isDemo, store, role, ...u }) => ({ ...u, demo: !!isDemo, hasPassword: !!password });
+// signsIn: false for the owner row in their other shops (they sign in with the main shop login)
+const safeUser = ({ password, phoneKey, isDemo, store, role, ...u }) => ({ ...u, demo: !!isDemo, hasPassword: !!password, signsIn: !!(u.email || phoneKey) });
 
 /**
  * Everything most views need, loaded in parallel: products, units, categories, brands, users,

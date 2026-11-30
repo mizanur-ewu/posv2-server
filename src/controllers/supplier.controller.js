@@ -12,6 +12,14 @@ const supplierFields = (body) => {
     address: body.address ? String(body.address).trim() : null,
   };
   if (!clean.name) throw apiError.badRequest("Supplier name is required");
+  // opening due: owed before using the app (negative = advance paid); only touched when sent
+  if (body.openingDue !== undefined) {
+    const due = r2(body.openingDue || 0);
+    if (!Number.isFinite(due)) throw apiError.badRequest("Enter a valid opening due");
+    if (due && !body.openingDate) throw apiError.badRequest("Select the date of the opening due");
+    clean.openingDue = due;
+    clean.openingDate = due ? toDate(body.openingDate) : null;
+  }
   return clean;
 };
 
@@ -96,7 +104,8 @@ const supplierDueRows = async (client, storeId) => {
     const purchase = r2(own.reduce((a, s) => a + stockTotal(s), 0));
     const paid = r2(payments.filter((p) => p.supplierId === sup.id).reduce((a, p) => a + p.amount, 0));
     const returned = r2(returns.filter((a) => a.supplierId === sup.id).reduce((a, x) => a + x.amount, 0));
-    return { ...sup, purchase, returned, paid, due: r2(purchase - returned - paid), entries: own.length };
+    const opening = r2(sup.openingDue || 0);
+    return { ...sup, opening, purchase, returned, paid, due: r2(opening + purchase - returned - paid), entries: own.length };
   });
 };
 

@@ -338,11 +338,16 @@ exports.updateUser = async (req, res, next) => {
     const id = req.params.id;
     const u = await prisma.user.findFirst({ where: { id, storeId: req.storeId } });
     if (!u) throw apiError.notFound("User not found");
+    // the owner's row in one of their other shops has no login of its own: they sign in from the main shop
+    if (u.isOwner && !u.email && !u.phoneKey) throw apiError.badRequest("The owner signs in with the login of their main shop. Change it there.");
     const clean = await userFields(req);
     await checkUnique(prisma, clean, id);
     const status = req.body.status === "inactive" ? "inactive" : req.body.status === "active" ? "active" : u.status;
     if (id === req.user.id && (status === "inactive" || req.body.roleId !== u.roleId)) {
       throw apiError.badRequest("You cannot deactivate yourself or change your own role");
+    }
+    if (u.isOwner && id !== req.user.id && (status === "inactive" || req.body.roleId !== u.roleId)) {
+      throw apiError.badRequest("The business owner cannot be deactivated or given another role");
     }
     if (u.status !== "active" && status === "active") await checkUserLimit(prisma, req.storeId);
     const data = { ...clean, roleId: req.body.roleId, status };

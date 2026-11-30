@@ -1,3 +1,4 @@
+const crypto = require("crypto");
 const dayjs = require("dayjs");
 const bcrypt = require("bcryptjs");
 const { prisma } = require("../config/db");
@@ -7,6 +8,7 @@ const { defaultRoles } = require("./permissions");
 const { normEmail, normPhone, toDate } = require("./helperFunction");
 const { isShopType, typeOptions, cleanText } = require("./shopTypes");
 const { withUpload } = require("./uploads");
+const { ownerLoginRow } = require("./owners");
 
 /* ---------------- platform settings (one row, cached a minute) ---------------- */
 let cache = { at: 0, value: null };
@@ -141,15 +143,22 @@ const shopPlace = ({ shopType, district, thana }) => {
  * given transaction. Units, categories, brands … come from the setup assistant the owner sees first
  * (`setupPending`); skipping it adds the starter units and expense categories.
  */
-const createShop = async (tx, { businessName, shopName, code, modules, planId, trialEndsAt, paidUntil, address, phone, source, owner, smsBalance = 0, shopType, district, thana }) => {
+const createShop = async (tx, { businessName, shopName, code, modules, planId, trialEndsAt, paidUntil, address, phone, source, owner, ownerUserId, smsBalance = 0, shopType, district, thana }) => {
+  // ownerUserId: one more shop for an existing owner (same company, same sign-in)
+  const existing = ownerUserId ? await tx.user.findFirst({ where: { id: ownerUserId, isOwner: true } }) : null;
+  if (ownerUserId && !existing) throw apiError.badRequest("Select the owner");
+  const loginRow = existing ? await ownerLoginRow(tx, existing.companyId) : null;
+  if (existing && !loginRow) throw apiError.badRequest("This owner has no sign-in. Give them an email or phone first.");
   const name = String(shopName || businessName || "").trim();
   if (!name) throw apiError.badRequest("Enter the shop name");
   const place = shopPlace({ shopType, district, thana });
-  if (!String(owner?.name || "").trim()) throw apiError.badRequest("Enter the owner's name");
-  if (!owner?.email && !owner?.phone) throw apiError.badRequest("Give the owner an email or phone number to log in with");
-  if (String(owner?.password || "").length < 6) throw apiError.badRequest("Password must be at least 6 characters");
-  const taken = await loginTaken(tx, owner);
-  if (taken) throw apiError.conflict(taken);
+  if (!existing) {
+    if (!String(owner?.name || "").trim()) throw apiError.badRequest("Enter the owner's name");
+    if (!owner?.email && !owner?.phone) throw apiError.badRequest("Give the owner an email or phone number to log in with");
+    if (String(owner?.password || "").length < 6) throw apiError.badRequest("Password must be at least 6 characters");
+    const taken = await loginTaken(tx, owner);
+    if (taken) throw apiError.conflict(taken);
+  }
 
   let plan = null;
   if (planId) {
@@ -158,7 +167,7 @@ const createShop = async (tx, { businessName, shopName, code, modules, planId, t
   }
   const mod = ["pos", "dealer", "both"].includes(modules) ? modules : plan?.modules || "both";
 
-  const company = await tx.company.create({ data: { name: String(businessName || name).trim() } });
+  const company = existing ? { id: existing.companyId } : await tx.company.create({ data: { name: String(businessName || name).trim() } });
   const store = await tx.store.create({
     data: {
       code: await makeShopCode(tx, name, code),
@@ -169,7 +178,7 @@ const createShop = async (tx, { businessName, shopName, code, modules, planId, t
       trialEndsAt: trialEndsAt ? toDate(trialEndsAt) : null,
       paidUntil: paidUntil ? toDate(paidUntil) : null,
       address: address || null,
-      phone: phone || owner.phone || null,
+      phone: phone || (existing ? null : owner.phone) || null,
       source: source || "admin",
       smsBalance: Math.max(0, parseInt(smsBalance, 10) || 0),
       ...place,
@@ -185,6 +194,25 @@ const createShop = async (tx, { businessName, shopName, code, modules, planId, t
     if (r.key === "admin") adminRole = role;
   }
 
+  if (existing) {
+    // the owner's row in this shop: no email / phone key (they sign in with their main shop's login)
+    // and a random password that is never used
+    const main = await tx.user.findUnique({ where: { id: loginRow.id } });
+    const user = await tx.user.create({
+      data: {
+        ...tenant,
+        name: main.name,
+        phone: main.phone,
+        loginWith: main.loginWith,
+        password: await bcrypt.hash(crypto.randomBytes(24).toString("hex"), 10),
+        roleId: adminRole.id,
+        isOwner: true,
+        isDemo: main.isDemo,
+      },
+    });
+    return { company, store, user: { ...user, email: main.email } };
+  }
+
   const email = normEmail(owner.email) || null;
   const ownerPhone = owner.phone ? String(owner.phone).trim() : null;
   const user = await tx.user.create({
@@ -197,6 +225,7 @@ const createShop = async (tx, { businessName, shopName, code, modules, planId, t
       loginWith: email ? "email" : "phone",
       password: await bcrypt.hash(String(owner.password), 10),
       roleId: adminRole.id,
+      isOwner: true,
     },
   });
   return { company, store, user };

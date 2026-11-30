@@ -1,5 +1,5 @@
 const express = require("express");
-const { login, logout, getDemoAccounts, changePassword, signup, getPublicInfo, forgotPassword, resetPassword } = require("../controllers/auth.controller");
+const { login, logout, getDemoAccounts, changePassword, signup, getPublicInfo, forgotPassword, resetPassword, getMyShops, switchShop } = require("../controllers/auth.controller");
 const authenticateJWT = require("../middlewares/authenticateJWT");
 
 const router = express.Router();
@@ -12,5 +12,7 @@ router.post("/reset", resetPassword);
 router.get("/demoAccounts", getDemoAccounts);
 router.post("/logout", authenticateJWT, logout);
 router.post("/changePassword", authenticateJWT, changePassword);
+router.get("/myShops", authenticateJWT, getMyShops);
+router.post("/switchShop", authenticateJWT, switchShop);
 
 module.exports = router;

@@ -11,17 +11,20 @@ const { imageFromBody, withUpload, removeUploads, removeStoreUploads } = require
 const { signShopToken } = require("../auth.controller");
 const { isShopType, cleanText, typeOptions } = require("../../utils/shopTypes");
 const { defaultRoles } = require("../../utils/permissions");
+const { ownerRows, ownerLoginRow } = require("../../utils/owners");
 
 const STORE_INCLUDE = { company: { select: { name: true } }, plan: { select: { id: true, name: true, priceMonthly: true, priceYearly: true, maxUsers: true, modules: true } } };
 
-/** Users of many shops → per shop: owner (first active Admin), active user count, last sign-in. */
+/** Users of many shops → per shop: owner (the owner row, else the first active Admin), active user count, last sign-in. */
 const userStats = (users) => {
   const m = new Map();
   users.forEach((u) => {
     const s = m.get(u.storeId) || { users: 0, lastActiveAt: null, owner: null };
     if (u.status === "active") s.users += 1;
     if (u.lastLoginAt && (!s.lastActiveAt || u.lastLoginAt > s.lastActiveAt)) s.lastActiveAt = u.lastLoginAt;
-    if (u.role?.system && !s.owner && u.status === "active") s.owner = { id: u.id, name: u.name, email: u.email, phone: u.phone, lastLoginAt: u.lastLoginAt };
+    const asOwner = { id: u.id, name: u.name, email: u.email, phone: u.phone, lastLoginAt: u.lastLoginAt, isOwner: !!u.isOwner };
+    if (u.isOwner) s.owner = asOwner;
+    else if (u.role?.system && !s.owner && u.status === "active") s.owner = asOwner;
     m.set(u.storeId, s);
   });
   return m;
@@ -85,11 +88,21 @@ exports.listShops = async (req, res, next) => {
     const [settings, stores, users, sales] = await Promise.all([
       getPlatformSettings(),
       prisma.store.findMany({ include: STORE_INCLUDE, orderBy: { createdAt: "desc" } }),
-      prisma.user.findMany({ select: { id: true, storeId: true, name: true, email: true, phone: true, status: true, lastLoginAt: true, role: { select: { system: true } } }, orderBy: { createdAt: "asc" } }),
+      prisma.user.findMany({ select: { id: true, storeId: true, companyId: true, name: true, email: true, phone: true, phoneKey: true, status: true, isOwner: true, lastLoginAt: true, role: { select: { system: true } } }, orderBy: { createdAt: "asc" } }),
       salesSince(dayjs().startOf("month")),
     ]);
     const stats = userStats(users);
-    const data = stores.map((s) => shopRow(s, settings, stats.get(s.id), sales.get(s.id)));
+    // an owner's shops share the company; their sign-in (email / phone) is on the main shop's owner row
+    const login = new Map(users.filter((u) => u.isOwner && (u.email || u.phoneKey)).map((u) => [u.companyId, u]));
+    const perCompany = new Map();
+    stores.forEach((s) => perCompany.set(s.companyId, (perCompany.get(s.companyId) || 0) + 1));
+    const data = stores.map((s) => {
+      const row = shopRow(s, settings, stats.get(s.id), sales.get(s.id));
+      const l = login.get(s.companyId);
+      if (row.owner?.isOwner && l) row.owner = { ...row.owner, email: l.email, phone: l.phone, loginUserId: l.id, lastLoginAt: l.lastLoginAt };
+      row.ownerShops = perCompany.get(s.companyId) || 1;
+      return row;
+    });
     return res.status(200).json({ status: "success", data });
   } catch (error) {
     logger.error(`Platform shops error: ${error.message}`);
@@ -121,11 +134,21 @@ exports.getShop = async (req, res, next) => {
     ]);
     const stats = userStats(users.map((u) => ({ ...u, role: u.role })));
     const row = shopRow(store, settings, stats.get(store.id), salesMonth.get(store.id));
+    // the owner's sign-in (main shop) and every shop of their business
+    if (row.owner?.isOwner) {
+      const login = await ownerLoginRow(prisma, store.companyId);
+      if (login) {
+        const l = await prisma.user.findUnique({ where: { id: login.id }, select: { id: true, email: true, phone: true, lastLoginAt: true } });
+        row.owner = { ...row.owner, email: l.email, phone: l.phone, lastLoginAt: l.lastLoginAt, loginUserId: l.id };
+      }
+    }
+    const ownerShopList = await prisma.store.findMany({ where: { companyId: store.companyId }, select: { id: true, name: true, code: true }, orderBy: { createdAt: "asc" } });
     const [products, customers, suppliers, invoices, stockEntries, employees] = counts;
     return res.status(200).json({
       status: "success",
       data: {
         ...row,
+        ownerShopList,
         salesToday: salesToday.get(store.id)?.sales || 0,
         invoicesToday: salesToday.get(store.id)?.invoices || 0,
         usage: { products, customers, suppliers, invoices, stockEntries, employees },
@@ -176,6 +199,7 @@ exports.createShop = async (req, res, next) => {
         smsBalance: settings.smsFreeCredits,
         ...startDates(b.billing, settings),
         owner: b.owner,
+        ownerUserId: b.ownerUserId || null, // one more shop for an existing owner
       }),
     );
     if (b.notes) await prisma.store.update({ where: { id: store.id }, data: { notes: b.notes } });
@@ -301,12 +325,23 @@ exports.openShop = async (req, res, next) => {
   }
 };
 
+/**
+ * A user of the shop. For the owner's row in one of their other shops, their sign-in row (main shop)
+ * instead: that is the only row with a login and a password that is used.
+ */
+const shopUserOrOwnerLogin = async (store, userId) => {
+  const user = await prisma.user.findFirst({ where: { id: userId, storeId: store.id } });
+  if (!user) throw apiError.notFound("User not found");
+  if (!user.isOwner || user.email || user.phoneKey) return user;
+  const login = await ownerLoginRow(prisma, user.companyId);
+  return login ? prisma.user.findUnique({ where: { id: login.id } }) : user;
+};
+
 /** Give a shop user a new password (e.g. the owner forgot it). */
 exports.resetUserPassword = async (req, res, next) => {
   try {
     const store = await loadShop(req.params.id);
-    const user = await prisma.user.findFirst({ where: { id: req.params.userId, storeId: store.id } });
-    if (!user) throw apiError.notFound("User not found");
+    const user = await shopUserOrOwnerLogin(store, req.params.userId);
     if (String(req.body.password || "").length < 6) throw apiError.badRequest("Password must be at least 6 characters");
     await prisma.user.update({
       where: { id: user.id },
@@ -323,8 +358,7 @@ exports.resetUserPassword = async (req, res, next) => {
 exports.updateShopUser = async (req, res, next) => {
   try {
     const store = await loadShop(req.params.id);
-    const user = await prisma.user.findFirst({ where: { id: req.params.userId, storeId: store.id } });
-    if (!user) throw apiError.notFound("User not found");
+    const user = await shopUserOrOwnerLogin(store, req.params.userId);
     const data = {};
     if (req.body.status) data.status = req.body.status === "inactive" ? "inactive" : "active";
     if (req.body.email !== undefined || req.body.phone !== undefined) {
@@ -368,6 +402,23 @@ const checkDeleteSecret = (typed) => {
   if (!crypto.timingSafeEqual(hash(typed), hash(secret))) throw apiError.forbidden("Wrong secret password");
 };
 
+/**
+ * Before the owner's main shop is deleted: their sign-in (email, phone, password) moves to their row in
+ * another of their shops, so they can still sign in to the shops they keep.
+ */
+const keepOwnerLogin = async (tx, store) => {
+  const rows = await ownerRows(tx, store.companyId);
+  const login = rows.find((r) => r.storeId === store.id && (r.email || r.phoneKey));
+  const next = rows.find((r) => r.storeId !== store.id);
+  if (!login || !next) return;
+  const full = await tx.user.findUnique({ where: { id: login.id } });
+  await tx.user.update({ where: { id: login.id }, data: { email: null, phoneKey: null } }); // free the unique login first
+  await tx.user.update({
+    where: { id: next.id },
+    data: { email: full.email, phone: full.phone, phoneKey: full.phoneKey, loginWith: full.loginWith, password: full.password, passwordChangedAt: full.passwordChangedAt, status: "active" },
+  });
+};
+
 /** Delete a shop and all its data for good. Body: { confirm: "<shop code>" }. Platform owner only. */
 exports.deleteShop = async (req, res, next) => {
   try {
@@ -378,6 +429,7 @@ exports.deleteShop = async (req, res, next) => {
     }
     await prisma.$transaction(
       async (tx) => {
+        await keepOwnerLogin(tx, store);
         await deleteShopData(tx, store.id);
         await tx.store.delete({ where: { id: store.id } });
         if (!(await tx.store.count({ where: { companyId: store.companyId } }))) await tx.company.delete({ where: { id: store.companyId } });

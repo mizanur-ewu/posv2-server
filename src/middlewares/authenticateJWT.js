@@ -4,7 +4,7 @@ const { logger } = require("../utils/logger");
 const { getPlatformSettings, billingOf } = require("../utils/platform");
 
 /** Requests a read-only (expired) shop can still make besides reading. */
-const ALWAYS_ALLOWED = ["/api/v1/auth/logout", "/api/v1/auth/changePassword"];
+const ALWAYS_ALLOWED = ["/api/v1/auth/logout", "/api/v1/auth/changePassword", "/api/v1/auth/switchShop"];
 
 /**
  * Checks the Bearer token of a shop user, loads the user with role and store, and attaches:
@@ -39,6 +39,7 @@ const authenticateJWT = async (req, res, next) => {
         roleId: true,
         storeId: true,
         companyId: true,
+        isOwner: true,
         role: { select: { id: true, key: true, name: true, system: true, permissions: true } },
         store: { select: { id: true, code: true, name: true, subscription: true, status: true, suspendReason: true, trialEndsAt: true, paidUntil: true } },
       },

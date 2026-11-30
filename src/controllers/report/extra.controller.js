@@ -207,6 +207,20 @@ exports.getSupplierLedger = async (req, res, next) => {
     const L = await loadLookups(prisma, storeId);
 
     const events = [];
+    // what was owed before using the app (negative = advance paid)
+    const openingDue = r2(supplier.openingDue || 0);
+    if (openingDue) {
+      events.push({
+        key: "open",
+        type: "opening_due",
+        date: supplier.openingDate || String(supplier.createdAt).slice(0, 10),
+        time: "",
+        order: -1,
+        ref: null,
+        debit: openingDue < 0 ? -openingDue : 0,
+        credit: openingDue > 0 ? openingDue : 0,
+      });
+    }
     stocks.forEach((s) => {
       const t = stockTotalsFrom({ stock: s, entryLots: lotsOf.get(s.id) || [], payments: [], returns: [] });
       events.push({
@@ -259,13 +273,13 @@ exports.getSupplierLedger = async (req, res, next) => {
     const returnedAll = r2(returns.reduce((a, x) => a + x.amount, 0));
     const paidAll = r2(payments.reduce((a, p) => a + p.amount, 0));
     const data = {
-      supplier: { id: supplier.id, name: supplier.name, phone: supplier.phone, address: supplier.address, email: supplier.email },
+      supplier: { id: supplier.id, name: supplier.name, phone: supplier.phone, address: supplier.address, email: supplier.email, openingDue, openingDate: supplier.openingDate },
       from: P.from,
       to: P.to,
       ...led,
       totals: { purchased: sumType("purchase", "credit"), returned: sumType("supplier_return", "debit"), paid: sumType("payment", "debit") },
       // same figure as GET /supplier/dues for this supplier
-      currentDue: r2(purchaseAll - returnedAll - paidAll),
+      currentDue: r2(openingDue + purchaseAll - returnedAll - paidAll),
       endsToday: P.endsToday,
     };
     return ok(res, data);
