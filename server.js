@@ -35,6 +35,8 @@ const reportRoutes = require("./src/routes/report.routes");
 const platformRoutes = require("./src/routes/platform.routes");
 const cashRoutes = require("./src/routes/cash.routes");
 const warrantyRoutes = require("./src/routes/warranty.routes");
+const couponRoutes = require("./src/routes/coupon.routes");
+const campaignRoutes = require("./src/routes/campaign.routes");
 
 const app = express();
 
@@ -155,6 +157,8 @@ app.use("/api/v1/report", reportRoutes);
 app.use("/api/v1/platform", platformRoutes);
 app.use("/api/v1/cash", cashRoutes);
 app.use("/api/v1/warranty", warrantyRoutes);
+app.use("/api/v1/coupons", couponRoutes);
+app.use("/api/v1/campaigns", campaignRoutes);
 
 // Health check endpoint
 app.get("/healthcheck", (req, res) => {

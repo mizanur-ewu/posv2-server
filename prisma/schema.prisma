@@ -202,10 +202,12 @@ model SmsLog {
   providerRef String?
   sentAt      DateTime?
   createdById String?
+  campaignId  String? // SmsCampaign that sent it (type "campaign")
   createdAt   DateTime  @default(now())
 
   @@index([status, createdAt])
   @@index([storeId, createdAt])
+  @@index([campaignId])
 }
 
 // "Forgot password": a 6-digit code sent by SMS, stored hashed, valid 10 minutes.
@@ -381,6 +383,8 @@ model Store {
   serialNumbers       SerialNumber[]
   warrantyClaims      WarrantyClaim[]
   cashClosings        CashClosing[]
+  coupons             Coupon[]
+  smsCampaigns        SmsCampaign[]
 
   @@unique([id, companyId])
 }
@@ -514,20 +518,20 @@ model Brand {
 }
 
 model Supplier {
-  id        String   @id @default(cuid())
-  name      String
-  phone     String?
-  email     String?
-  address   String?
-  status    Status   @default(active)
+  id          String    @id @default(cuid())
+  name        String
+  phone       String?
+  email       String?
+  address     String?
+  status      Status    @default(active)
   // what the shop owed the supplier before using the app (negative = advance paid), as of openingDate
   openingDue  Decimal   @default(0) @db.Decimal(14, 2)
   openingDate DateTime? @db.Date
-  storeId   String
-  companyId String
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
-  store     Store    @relation(fields: [storeId, companyId], references: [id, companyId], onDelete: Cascade)
+  storeId     String
+  companyId   String
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  store       Store     @relation(fields: [storeId, companyId], references: [id, companyId], onDelete: Cascade)
 
   @@index([storeId])
 }
@@ -602,7 +606,6 @@ model Product {
   @@unique([storeId, code])
   @@index([storeId, parentId])
 }
-
 
 // Stock entry header (one supplier receipt)
 model Stock {
@@ -1001,10 +1004,12 @@ model SalesInvoice {
   vatPercent     Decimal           @default(0) @db.Decimal(5, 2)
   vatAmount      Decimal           @default(0) @db.Decimal(14, 2)
   totalDiscount  Decimal           @default(0) @db.Decimal(14, 2)
-  voucherAmount  Decimal           @default(0) @db.Decimal(14, 2)
+  voucherAmount  Decimal           @default(0) @db.Decimal(14, 2) // coupon discount (couponId)
+  couponId       String? // Coupon used on this sale (POS)
+  couponCode     String? // the code as it was at the sale
   roundOff       Decimal           @default(0) @db.Decimal(14, 2) // POS: paisa dropped to whole taka (inside totalDiscount, but not a discount given)
   totalAmount    Decimal           @db.Decimal(14, 2)
-  totalPaid     Decimal           @default(0) @db.Decimal(14, 2)
+  totalPaid      Decimal           @default(0) @db.Decimal(14, 2)
   totalDue       Decimal           @default(0) @db.Decimal(14, 2)
   returnedAmount Decimal           @default(0) @db.Decimal(14, 2)
   refundedAmount Decimal           @default(0) @db.Decimal(14, 2)
@@ -1026,6 +1031,7 @@ model SalesInvoice {
   @@index([issueId])
   @@index([salesOrderId])
   @@index([soldToId])
+  @@index([couponId])
 }
 
 // One line = sale from ONE lot
@@ -1223,4 +1229,58 @@ model Notification {
   store     Store     @relation(fields: [storeId, companyId], references: [id, companyId], onDelete: Cascade)
 
   @@index([storeId, userId])
+}
+
+// ---------------------------------------------------------------------
+// Marketing: coupons and SMS campaigns
+// ---------------------------------------------------------------------
+
+// A shared code (EID20) the cashier types at POS. Its discount goes into SalesInvoice.voucherAmount and the
+// sale keeps couponId / couponCode. Uses are counted from the sales, so a deleted sale frees its use.
+model Coupon {
+  id               String   @id @default(cuid())
+  code             String // upper case, unique in the shop
+  title            String?
+  type             String // percent | amount
+  value            Decimal  @db.Decimal(14, 2)
+  maxDiscount      Decimal? @db.Decimal(14, 2) // percent: at most this many taka off
+  minPurchase      Decimal? @db.Decimal(14, 2) // bill (after other discounts) must be at least this
+  startDate        DateTime @db.Date
+  endDate          DateTime @db.Date
+  usageLimit       Int? // uses in all; empty = no limit
+  perCustomerLimit Int? // uses per customer; set = a customer must be chosen on the bill
+  // what the discount is on: "bill" = the whole bill; "items" = only the products in these lists (any one matches;
+  // a product includes its variants)
+  appliesTo        String   @default("bill")
+  productIds       String[] @default([])
+  categoryIds      String[] @default([])
+  subCategoryIds   String[] @default([])
+  brandIds         String[] @default([])
+  status           Status   @default(active)
+  createdById      String
+  storeId          String
+  companyId        String
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+  store            Store    @relation(fields: [storeId, companyId], references: [id, companyId], onDelete: Cascade)
+
+  @@unique([storeId, code])
+}
+
+// One SMS sent to many customers at once. Each SMS is an SmsLog row (type "campaign", campaignId).
+model SmsCampaign {
+  id          String   @id @default(cuid())
+  name        String
+  message     String // as written, with {name} {code} … not filled in
+  couponId    String?
+  filters     Json     @default("{}") // the customer filters used, to show later
+  recipients  Int      @default(0)
+  smsParts    Int      @default(0) // SMS needed for all of them
+  createdById String
+  storeId     String
+  companyId   String
+  createdAt   DateTime @default(now())
+  store       Store    @relation(fields: [storeId, companyId], references: [id, companyId], onDelete: Cascade)
+
+  @@index([storeId, createdAt])
 }

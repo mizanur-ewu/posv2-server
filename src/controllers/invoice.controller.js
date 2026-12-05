@@ -10,6 +10,7 @@ const { stockTransaction, lotAvailable } = require("../utils/stock/stockWork");
 const { storeTransaction } = require("../utils/storeTransaction");
 const { createInvoice, updateInvoice, receivePayment, deleteInvoice } = require("../utils/stock/sales");
 const { loadLookups, invoiceViews } = require("../utils/viewHelper");
+const { couponForSale } = require("../services/coupon");
 
 const INVOICE_LIST = { details: true };
 const INVOICE_FULL = { details: { orderBy: { line: "asc" } }, payments: { orderBy: { line: "asc" } } };
@@ -162,8 +163,10 @@ exports.createPosInvoice = async (req, res, next) => {
     await posGuard(req, req.body);
 
     const store = await prisma.store.findUnique({ where: { id: req.storeId }, select: { allowDue: true } });
-    const invoice = await stockTransaction(ctxOf(req), (work) =>
-      createInvoice(work, {
+    const invoice = await stockTransaction(ctxOf(req), async (work) => {
+      // coupon (optional): {} without one, so the sale is saved exactly as before
+      const coupon = await couponForSale(work.tx, req.storeId, { ...req.body, customerId: soldToId });
+      return createInvoice(work, {
         channel: "pos",
         wholeTaka: true,
         allowDue: store?.allowDue !== false,
@@ -172,8 +175,9 @@ exports.createPosInvoice = async (req, res, next) => {
         billDiscount: Number(billDiscount) || 0,
         vatPercent: Number(vatPercent) || 0,
         payments: Array.isArray(payments) ? payments : [],
-      }),
-    );
+        ...coupon,
+      });
+    });
     const data = await invoiceDetailView(prisma, req.storeId, invoice.id);
     logger.info(`POS invoice ${invoice.invoiceNo} created by ${req.user.id}`);
     // thank-you SMS to a known customer (only if the shop turned it on; queued, never blocks the sale)
@@ -207,16 +211,19 @@ exports.updatePosInvoice = async (req, res, next) => {
     await posGuard(req, req.body, original);
     const { soldToId, lines = [], billDiscount = 0, vatPercent = 0, payments = [] } = req.body;
     const store = await prisma.store.findUnique({ where: { id: req.storeId }, select: { allowDue: true } });
-    const invoice = await stockTransaction(ctxOf(req), (work) =>
-      updateInvoice(work, req.params.id, {
+    const invoice = await stockTransaction(ctxOf(req), async (work) => {
+      // coupon (optional): this sale doesn't count against its limits, and a coupon it already had stays valid
+      const coupon = await couponForSale(work.tx, req.storeId, { ...req.body, customerId: soldToId, excludeInvoiceId: original.id, keepId: original.couponId });
+      return updateInvoice(work, req.params.id, {
         allowDue: store?.allowDue !== false,
         soldToId: soldToId || null,
         lines,
         billDiscount: Number(billDiscount) || 0,
         vatPercent: Number(vatPercent) || 0,
         payments: Array.isArray(payments) ? payments : [],
-      }),
-    );
+        ...coupon,
+      });
+    });
     const data = await invoiceDetailView(prisma, req.storeId, invoice.id);
     logger.info(`POS invoice ${invoice.invoiceNo} edited by ${req.user.id}`);
     return res.status(200).json({ status: "success", message: `Invoice ${invoice.invoiceNo} updated`, data });

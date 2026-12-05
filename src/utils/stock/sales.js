@@ -46,6 +46,8 @@ const createInvoice = async (work, payload) => {
     lines = [],
     billDiscount = 0,
     voucherAmount = 0,
+    couponId = null, // POS coupon (src/services/coupon.js): its discount is voucherAmount
+    couponCode = null,
     vatPercent = 0,
     payments = [],
     soldDate,
@@ -179,6 +181,8 @@ const createInvoice = async (work, payload) => {
     subtotal: r2(subtotal),
     vatPercent: Number(vatPercent) || 0,
     voucherAmount: r2(voucherAmount),
+    couponId: couponId || null,
+    couponCode: couponCode || null,
     returnedAmount: 0,
     refundedAmount: 0,
   };

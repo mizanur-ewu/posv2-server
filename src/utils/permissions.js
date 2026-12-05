@@ -26,15 +26,18 @@ const PAGES = [
   { key: "warranty", label: "IMEI & Warranty", actions: ["view", "create", "edit"] },
   { key: "reports", label: "Reports", actions: ["view"] },
   { key: "settings", label: "Settings", actions: ["view", "edit"] },
+  { key: "coupons", label: "Coupons", actions: ["view", "create", "edit", "delete"] },
+  { key: "smsCampaign", label: "SMS Campaign", actions: ["view", "create"] },
 ];
 
 /** Pages each subscription plan opens (same as the frontend's AppContext). */
 const COMMON = ["dashboard", "products", "stock", "adjustments", "inventory", "discounts", "barcodes", "supplierPayments", "customerDues", "expenses", "invoices", "returns", "reports", "settings", "cashClosing", "warranty"];
 const DEALER = ["retailers", "employees", "myOrders", "orders", "issues", "settlement"];
+// Marketing: coupons are used at POS; SMS campaigns go to any customer
 const MODULE_PAGES = {
-  pos: [...COMMON, "pos"],
-  dealer: [...COMMON, ...DEALER],
-  both: [...COMMON, "pos", ...DEALER],
+  pos: [...COMMON, "pos", "coupons", "smsCampaign"],
+  dealer: [...COMMON, ...DEALER, "smsCampaign"],
+  both: [...COMMON, "pos", ...DEALER, "coupons", "smsCampaign"],
 };
 
 /** Every page with every action – the Admin (system) role. */
