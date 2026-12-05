@@ -5,7 +5,7 @@
 const PAGES = [
   { key: "dashboard", label: "Dashboard", actions: ["view"] },
   { key: "pos", label: "New Sales / POS Sales", actions: ["view", "create", "changePrice", "discount"] },
-  { key: "invoices", label: "Sales History", actions: ["view", "create", "cancel", "delete"] },
+  { key: "invoices", label: "Sales History", actions: ["view", "create", "cancel", "edit", "delete"] },
   { key: "returns", label: "Customer Returns", actions: ["view", "create"] },
   { key: "stock", label: "Add Stock / Stock History", actions: ["view", "create", "edit", "delete"] },
   { key: "adjustments", label: "Stock Return and Adjustment", actions: ["view", "create", "edit", "delete"] },

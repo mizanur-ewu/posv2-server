@@ -64,6 +64,11 @@ platform settings, the platform owner and the demo shop (safe to run again).
   claimed so two server processes never send the same one. Test mode until `PlatformSetting.smsLive`.
   Shop messages (sale, payment, due reminder, daily summary 21:30) cost 1 credit per SMS part
   (`Store.smsBalance`, topped up by the platform); OTP, expiry reminders (10:00) and tests are free.
+  Buying SMS: a shop pays the platform and sends a request (`SmsRequest`, Settings → SMS → Buy SMS);
+  a platform admin approves it in Admin console → SMS (credits added, shop notified) or rejects it with a
+  reason. `PlatformSetting.smsRate` (price of 1 SMS) is shown to shops; empty = no price.
+  The gateway only takes whitelisted server IPs: only the live server sends. Any other server on the same
+  database (a development PC) sets `SMS_SEND=off` – it queues SMS but neither sends nor runs the SMS crons.
 - **Forgot password**: `POST /auth/forgot` sends a 6-digit code (hashed, 10 min, 5 tries), `POST /auth/reset`.
 - **Day close** (`/cash/closing*`): per cashier per day, from `src/utils/money.js` (every money movement:
   sale payments, due collections, SR deposits, staff payments in; refunds, expenses, supplier payments out).

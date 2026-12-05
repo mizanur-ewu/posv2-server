@@ -33,6 +33,10 @@ router.post("/shops/:id/sms-credits", smsAdmin.addShopCredits);
 router.get("/sms", smsAdmin.getSmsOverview);
 router.patch("/sms", requireOwner, smsAdmin.updateSmsSettings);
 router.post("/sms/test", smsAdmin.sendTestSms);
+// shops buying SMS: their requests, approve (adds the SMS) or reject
+router.get("/sms/requests", smsAdmin.listSmsRequests);
+router.post("/sms/requests/:id/approve", smsAdmin.approveSmsRequest);
+router.post("/sms/requests/:id/reject", smsAdmin.rejectSmsRequest);
 
 router.get("/plans", billing.listPlans);
 router.post("/plans", requireOwner, billing.createPlan);

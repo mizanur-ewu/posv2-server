@@ -4,8 +4,9 @@ const { prisma } = require("../../config/db");
 const apiError = require("../../utils/apiError");
 const { r2, r3, ymd, today, toDate, indexBy } = require("../../utils/helperFunction");
 const { lotAvailable } = require("../../utils/stock/stockWork");
-const { stockTotalsFrom, splitOutQty } = require("../../utils/stock/stockEntry");
+const { stockTotalsFrom, splitOutQty, stockChecks, stockDeleteBlockReason } = require("../../utils/stock/stockEntry");
 const { loadLookups } = require("../../utils/viewHelper");
+const { supplierBalances } = require("../../utils/stock/supplierBalance");
 
 /**
  * Statements, stock movement, sales breakdown, dead stock, purchases and VAT.
@@ -192,7 +193,6 @@ exports.getSupplierLedger = async (req, res, next) => {
     const lots = stocks.length
       ? await prisma.stockDetails.findMany({
           where: { storeId, rootStockId: { in: stocks.map((s) => s.id) } },
-          select: { id: true, stockId: true, rootStockId: true, productId: true, quantity: true, purchasePrice: true, sourceStockDetailsId: true },
         })
       : [];
     const retLots = returns.length
@@ -205,6 +205,11 @@ exports.getSupplierLedger = async (req, res, next) => {
       lotsOf.get(l.rootStockId).push(l);
     });
     const L = await loadLookups(prisma, storeId);
+    // Edit / Delete on the ledger: whether each entry can be deleted, and what goes with it (as on All Stock History)
+    const byStock = new Map(stocks.map((s) => [s.id, lotsOf.get(s.id) || []]));
+    const checks = await stockChecks(prisma, storeId, byStock, (id) => L.pName(id));
+    const ownPaid = new Map();
+    payments.forEach((p) => p.stockId && ownPaid.set(p.stockId, r2((ownPaid.get(p.stockId) || 0) + Number(p.amount))));
 
     const events = [];
     // what was owed before using the app (negative = advance paid)
@@ -236,6 +241,10 @@ exports.getSupplierLedger = async (req, res, next) => {
         subtotal: t.subtotal,
         vat: t.vat,
         vatPercent: s.vatPercent,
+        canDelete: !checks.get(s.id).blockers.length,
+        deleteBlockReason: stockDeleteBlockReason(checks.get(s.id)),
+        deleteCascade: checks.get(s.id).cascade,
+        paidWithEntry: ownPaid.get(s.id) || 0,
         debit: 0,
         credit: t.total,
       });
@@ -260,6 +269,8 @@ exports.getSupplierLedger = async (req, res, next) => {
         order: 2,
         ref: p.stockId ? ST.get(p.stockId)?.code || null : null,
         stockId: p.stockId,
+        paymentId: p.id,
+        paymentMethodId: p.paymentMethodId,
         method: M.get(p.paymentMethodId)?.name || null,
         remark: p.remark || null,
         debit: p.amount,
@@ -269,17 +280,17 @@ exports.getSupplierLedger = async (req, res, next) => {
 
     const led = buildLedger(events, P, -1);
     const sumType = (type, k) => r2(led.lines.filter((l) => l.type === type).reduce((a, l) => a + l[k], 0));
-    const purchaseAll = r2(events.filter((e) => e.type === "purchase").reduce((a, e) => a + e.credit, 0));
-    const returnedAll = r2(returns.reduce((a, x) => a + x.amount, 0));
-    const paidAll = r2(payments.reduce((a, p) => a + p.amount, 0));
+    // the supplier's due from the one place every screen reads it (Supplier Payments, dashboard, stock list)
+    const bal = (await supplierBalances(prisma, storeId, { supplierIds: [supplierId] })).suppliers.get(supplierId);
     const data = {
       supplier: { id: supplier.id, name: supplier.name, phone: supplier.phone, address: supplier.address, email: supplier.email, openingDue, openingDate: supplier.openingDate },
       from: P.from,
       to: P.to,
       ...led,
       totals: { purchased: sumType("purchase", "credit"), returned: sumType("supplier_return", "debit"), paid: sumType("payment", "debit") },
-      // same figure as GET /supplier/dues for this supplier
-      currentDue: r2(openingDue + purchaseAll - returnedAll - paidAll),
+      // same figure as GET /supplier/dues for this supplier (negative = the supplier holds an advance)
+      currentDue: bal.due,
+      advance: bal.advance,
       endsToday: P.endsToday,
     };
     return ok(res, data);
@@ -489,14 +500,17 @@ exports.getSalesBy = async (req, res, next) => {
       const billDisc = inv.totalDiscount - inv.details.reduce((a, d) => a + d.discountAmount, 0);
       inv.details.forEach((d) => {
         const k = keyOf(inv, d);
-        const g = (m[k] ||= { key: k, soldQty: 0, returnedQty: 0, gross: 0, discount: 0, net: 0, cost: 0, invoiceIds: new Set(), productIds: new Set() });
+        const g = (m[k] ||= { key: k, soldQty: 0, returnedQty: 0, gross: 0, discount: 0, roundOff: 0, net: 0, cost: 0, invoiceIds: new Set(), productIds: new Set() });
         const netQty = d.salesQuantity - d.returnedQuantity;
         const ratio = d.salesQuantity ? netQty / d.salesQuantity : 0;
         const billShare = lineSum ? (billDisc * d.total) / lineSum : 0;
+        // the paisa a POS bill drops to whole taka come off net too, but are not a discount given
+        const roundShare = lineSum ? ((inv.roundOff || 0) * d.total) / lineSum : 0;
         g.soldQty += d.salesQuantity;
         g.returnedQty += d.returnedQuantity;
         g.gross += (d.total + d.discountAmount) * ratio; // the line's own gross (exact also for lines sold in another unit)
-        g.discount += (d.discountAmount + billShare) * ratio;
+        g.discount += (d.discountAmount + billShare - roundShare) * ratio;
+        g.roundOff += roundShare * ratio;
         g.net += (d.total - billShare) * ratio;
         g.cost += netQty * d.purchasePrice;
         g.invoiceIds.add(inv.id);
@@ -517,6 +531,7 @@ exports.getSalesBy = async (req, res, next) => {
           qty: r3(g.soldQty - g.returnedQty),
           gross: r2(g.gross),
           discount: r2(g.discount),
+          roundOff: r2(g.roundOff),
           net,
           cost,
           profit,
@@ -527,7 +542,7 @@ exports.getSalesBy = async (req, res, next) => {
       })
       .sort((a, b) => b.net - a.net);
     const sumK = (k) => r2(rows.reduce((a, x) => a + x[k], 0));
-    const totals = { gross: sumK("gross"), discount: sumK("discount"), net: sumK("net"), cost: sumK("cost"), profit: sumK("profit"), invoices: invoices.length };
+    const totals = { gross: sumK("gross"), discount: sumK("discount"), roundOff: sumK("roundOff"), net: sumK("net"), cost: sumK("cost"), profit: sumK("profit"), invoices: invoices.length };
     totals.margin = totals.net ? r2((totals.profit / totals.net) * 100) : 0;
     return ok(res, { from: P.from, to: P.to, group, rows, totals });
   } catch (error) {
@@ -631,15 +646,13 @@ exports.getPurchaseReport = async (req, res, next) => {
       loadLookups(prisma, storeId),
     ]);
     const ids = stocks.map((s) => s.id);
-    const [lots, payments] = ids.length
+    const [lots, balances] = ids.length
       ? await Promise.all([
           prisma.stockDetails.findMany({ where: { storeId, rootStockId: { in: ids } } }),
-          prisma.supplierPayment.findMany({ where: { storeId, stockId: { in: ids } } }),
+          // paid / due as the stock list and supplier dues show them (old-due payments clear the oldest entries)
+          supplierBalances(prisma, storeId),
         ])
-      : [[], []];
-    const returns = lots.length
-      ? await prisma.stockAdjustment.findMany({ where: { storeId, adjustmentType: "supplier_return", stockDetailsId: { in: lots.map((l) => l.id) } } })
-      : [];
+      : [[], null];
     const S = indexBy(suppliers);
     const lotsOf = new Map(ids.map((id) => [id, []]));
     lots.forEach((l) => lotsOf.get(l.rootStockId)?.push(l));
@@ -648,8 +661,7 @@ exports.getPurchaseReport = async (req, res, next) => {
     const entries = stocks
       .map((s) => {
         const entryLots = lotsOf.get(s.id) || [];
-        const lotIds = new Set(entryLots.map((l) => l.id));
-        const t = stockTotalsFrom({ stock: s, entryLots, payments: payments.filter((p) => p.stockId === s.id), returns: returns.filter((a) => lotIds.has(a.stockDetailsId)) });
+        const t = balances.entries.get(s.id);
         let qty = 0;
         entryLots
           .filter((l) => l.stockId === s.id)
@@ -697,7 +709,10 @@ exports.getPurchaseReport = async (req, res, next) => {
       }))
       .sort((a, b) => b.value - a.value);
     const sumK = (k) => r2(entries.reduce((a, x) => a + x[k], 0));
-    const totals = { entries: entries.length, subtotal: sumK("subtotal"), vat: sumK("vat"), total: sumK("total"), paid: sumK("paid"), returned: sumK("returned"), due: sumK("due") };
+    // advance the suppliers of these entries still hold (paid ahead, not used by any entry yet)
+    const supIds = [...new Set(entries.map((e) => e.supplierId).filter(Boolean))];
+    const advance = r2(supIds.reduce((a, id) => a + (balances?.suppliers.get(id)?.advance || 0), 0));
+    const totals = { entries: entries.length, subtotal: sumK("subtotal"), vat: sumK("vat"), total: sumK("total"), paid: sumK("paid"), returned: sumK("returned"), due: sumK("due"), advance };
     return ok(res, { from: P.from, to: P.to, entries, products, totals });
   } catch (error) {
     logger.error(`Purchase report error: ${error.message}`);

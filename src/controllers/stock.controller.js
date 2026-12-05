@@ -11,8 +11,8 @@ const {
 const {
   splitOutQty,
   lotMinQty,
-  stockTotalsFrom,
   usedLotIds,
+  entryPaymentOf,
   stockChecks,
   stockDeleteBlockReason,
   priceChangeConflict,
@@ -21,6 +21,7 @@ const {
   deleteStock,
 } = require("../utils/stock/stockEntry");
 const { loadLookups, skuViews, skuView } = require("../utils/viewHelper");
+const { supplierBalances } = require("../utils/stock/supplierBalance");
 const { factorOf } = require("../utils/units");
 
 /** Entry lots (own + split) grouped by stock entry. */
@@ -38,18 +39,14 @@ exports.getAllStock = async (req, res, next) => {
   try {
     await ensureDiscountsSwept(prisma, ctxOf(req));
     const where = { storeId: req.storeId };
-    const [stocks, lots, payments, returns, suppliers, users, products] =
+    const [stocks, lots, balances, suppliers, users, products] =
       await Promise.all([
         prisma.stock.findMany({ where }),
         prisma.stockDetails.findMany({
           where: { ...where, rootStockId: { not: null } },
         }),
-        prisma.supplierPayment.findMany({
-          where: { ...where, stockId: { not: null } },
-        }),
-        prisma.stockAdjustment.findMany({
-          where: { ...where, adjustmentType: "supplier_return" },
-        }),
+        // paid / due of every entry, with old-due payments spread over the oldest open entries
+        supplierBalances(prisma, req.storeId),
         prisma.supplier.findMany({ where, select: { id: true, name: true } }),
         prisma.user.findMany({ where, select: { id: true, name: true } }),
         prisma.product.findMany({ where, select: { id: true, name: true } }),
@@ -69,18 +66,12 @@ exports.getAllStock = async (req, res, next) => {
     const data = stocks
       .map((s) => {
         const entryLots = byStock.get(s.id) || [];
-        const lotIds = new Set(entryLots.map((l) => l.id));
         const check = checks.get(s.id);
         return {
           ...s,
           supplier: S.get(s.supplierId)?.name || "—",
           createdBy: U.get(s.createdById)?.name || "—",
-          ...stockTotalsFrom({
-            stock: s,
-            entryLots,
-            payments: payments.filter((p) => p.stockId === s.id),
-            returns: returns.filter((a) => lotIds.has(a.stockDetailsId)),
-          }),
+          ...balances.entries.get(s.id),
           canDelete: !check.blockers.length,
           deleteBlockReason: stockDeleteBlockReason(check),
           // removed together with the entry (shown in the delete confirm)
@@ -111,7 +102,7 @@ exports.getStockById = async (req, res, next) => {
       where: { id, storeId: req.storeId },
     });
     if (!s) throw apiError.notFound("Stock entry not found");
-    const [L, entryLots, payments, returns, supplier, user] = await Promise.all(
+    const [L, entryLots, payments, balances, supplier, user] = await Promise.all(
       [
         loadLookups(prisma, req.storeId),
         prisma.stockDetails.findMany({
@@ -122,9 +113,7 @@ exports.getStockById = async (req, res, next) => {
           where: { storeId: req.storeId, stockId: id },
           orderBy: { createdAt: "asc" },
         }),
-        prisma.stockAdjustment.findMany({
-          where: { storeId: req.storeId, adjustmentType: "supplier_return" },
-        }),
+        supplierBalances(prisma, req.storeId, s.supplierId ? { supplierIds: [s.supplierId] } : {}),
         s.supplierId
           ? prisma.supplier.findUnique({
               where: { id: s.supplierId },
@@ -137,7 +126,6 @@ exports.getStockById = async (req, res, next) => {
         }),
       ],
     );
-    const lotIds = new Set(entryLots.map((l) => l.id));
     const own = entryLots.filter((l) => l.stockId === id);
     const used = await usedLotIds(prisma, req.storeId, own, entryLots);
 
@@ -145,12 +133,12 @@ exports.getStockById = async (req, res, next) => {
       ...s,
       supplier: supplier?.name || "—",
       createdBy: user?.name || "—",
-      ...stockTotalsFrom({
-        stock: s,
-        entryLots,
-        payments,
-        returns: returns.filter((a) => lotIds.has(a.stockDetailsId)),
-      }),
+      // paidWithEntry + paidFromOldDue (old-due payments / advance used for this entry) = paid
+      ...balances.entries.get(id),
+      // the payment made in the entry form: the edit form shows it and changes it in place
+      entryPayment: (({ amount, paymentMethodId }) => ({ amount, paymentMethodId }))(entryPaymentOf(payments)),
+      // the supplier's advance still unused (pays the next entries)
+      supplierAdvance: balances.suppliers.get(s.supplierId)?.advance || 0,
       details: own.map((l) => ({
         ...l,
         ...L.pInfo(l.productId),

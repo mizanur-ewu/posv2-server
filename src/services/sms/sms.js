@@ -52,6 +52,8 @@ const TEMPLATES = {
   },
 };
 const EVENT_KEYS = ["sale", "payment", "due_reminder", "daily_summary"];
+/** Products in the sale SMS: none, names (with quantity) on one line, or one line per product with price. */
+const SALE_ITEMS = ["none", "names", "details"];
 
 /** A shop's SMS settings with defaults filled in. */
 const shopSmsSettings = (store) => {
@@ -63,11 +65,52 @@ const shopSmsSettings = (store) => {
     templates: Object.fromEntries(EVENT_KEYS.map((k) => [k, (s.templates && s.templates[k]) || TEMPLATES[language][k]])),
     customTemplates: s.templates || {},
     ownerPhone: s.ownerPhone || "",
+    saleItems: SALE_ITEMS.includes(s.saleItems) ? s.saleItems : "none",
   };
 };
 
 const fill = (template, vars) => String(template || "").replace(/\{(\w+)\}/g, (m, k) => (vars[k] !== undefined && vars[k] !== null ? String(vars[k]) : m));
 const tk = (n) => r2(n).toLocaleString("en-IN", { maximumFractionDigits: 2 });
+const qtyText = (n) => String(Math.round(Number(n || 0) * 1000) / 1000);
+
+/* ---------------- products in the sale SMS ---------------- */
+// The settings page shows a preview built the same way (client: pages/settings/Settings.jsx → saleItemsText).
+const MAX_SMS_ITEMS = 10;
+const ITEM_WORDS = {
+  en: { title: "Items", more: (n) => `+${n} more`, line: (l) => `x Tk ${tk(l.price)} = Tk ${tk(l.total)}` },
+  bn: { title: "পণ্য", more: (n) => `আরও ${n}টি`, line: (l) => `x ${tk(l.price)} = ${tk(l.total)} টাকা` },
+};
+
+/**
+ * The products of a sale as SMS text.
+ *   names:   "Items: Rice 5 Kg, Oil 2 Ltr"
+ *   details: "Items:\n1. Rice 5 Kg x Tk 70 = Tk 350\n2. …"
+ * lines: [{ name, qty, unit, price, total }]. At most 10 products, then "+3 more".
+ */
+const saleItemsText = (lines, mode, language = "en") => {
+  if (!Array.isArray(lines) || !lines.length || !["names", "details"].includes(mode)) return "";
+  const w = ITEM_WORDS[language] || ITEM_WORDS.en;
+  const shown = lines.slice(0, MAX_SMS_ITEMS);
+  const more = lines.length - shown.length;
+  const nameQty = (l) => [l.name, qtyText(l.qty), l.unit].filter((x) => x !== undefined && x !== null && x !== "").join(" ");
+  if (mode === "names") return `${w.title}: ${shown.map(nameQty).join(", ")}${more > 0 ? `, ${w.more(more)}` : ""}`;
+  const rows = shown.map((l, i) => `${i + 1}. ${nameQty(l)} ${w.line(l)}`);
+  if (more > 0) rows.push(w.more(more));
+  return `${w.title}:\n${rows.join("\n")}`;
+};
+
+/** Puts the product text where the shop wrote {items}, or on a new line at the end. */
+const withItems = (message, itemsText) => {
+  if (/\{items\}/.test(message)) {
+    return message
+      .replace(/\{items\}/g, itemsText)
+      .replace(/[ \t]+\n/g, "\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .replace(/ {2,}/g, " ")
+      .trim();
+  }
+  return itemsText ? `${message}\n${itemsText}` : message;
+};
 
 /* ---------------- queue ---------------- */
 /**
@@ -87,15 +130,21 @@ const queueSms = async ({ storeId = null, to, message, type, createdById = null 
   return prisma.smsLog.create({ data: { ...base, status: "queued" } });
 };
 
-/** A shop event → the shop's template → queued, if the shop turned that event on. Never throws. */
+/**
+ * A shop event → the shop's template → queued, if the shop turned that event on. Never throws.
+ * vars.items (sale only): [{ name, qty, unit, price, total }], added as the shop chose in its SMS settings.
+ */
 const shopEvent = async (storeId, event, to, vars) => {
   try {
     const store = await prisma.store.findUnique({ where: { id: storeId }, select: { id: true, name: true, smsSettings: true, status: true } });
     if (!store || store.status !== "active") return null;
     const s = shopSmsSettings(store);
     if (!s.events[event]) return null;
-    const money = Object.fromEntries(Object.entries(vars).map(([k, v]) => [k, typeof v === "number" ? tk(v) : v]));
-    return await queueSms({ storeId, to, type: event, message: fill(s.templates[event], { shop: store.name, ...money }) });
+    const { items, ...rest } = vars;
+    const money = Object.fromEntries(Object.entries(rest).map(([k, v]) => [k, typeof v === "number" ? tk(v) : v]));
+    let message = fill(s.templates[event], { shop: store.name, ...money });
+    if (event === "sale") message = withItems(message, saleItemsText(items, s.saleItems, s.language));
+    return await queueSms({ storeId, to, type: event, message });
   } catch (e) {
     logger.error(`SMS event ${event} failed: ${e.message}`);
     return null;
@@ -104,6 +153,7 @@ const shopEvent = async (storeId, event, to, vars) => {
 
 /* ---------------- worker ---------------- */
 let busy = false;
+let lastNoKeysWarning = 0;
 
 /** Password codes are never kept readable once the SMS has gone (logs, admin screens). */
 const maskCode = (sms) => (sms.type === "otp" ? sms.message.replace(/\b\d{4,8}\b/g, "******") : sms.message);
@@ -118,6 +168,15 @@ const processQueue = async () => {
     const queued = await prisma.smsLog.findMany({ where: { status: "queued" }, orderBy: { createdAt: "asc" }, take: 25 });
     if (!queued.length) return;
     const setting = await prisma.platformSetting.findUnique({ where: { id: "default" }, select: { smsLive: true } });
+    // A server without the gateway keys leaves the queue alone: another server on the same database
+    // that has them sends these, instead of this one marking them failed.
+    if (setting?.smsLive && !provider.isConfigured()) {
+      if (Date.now() - lastNoKeysWarning > 10 * 60 * 1000) {
+        lastNoKeysWarning = Date.now();
+        logger.warn(`SMS is live but this server has no SMS_API_KEY / SMS_SENDER_ID: ${queued.length} message(s) left in the queue`);
+      }
+      return;
+    }
     for (const sms of queued) {
       // claim it, so a second server process never sends the same message
       const claimed = await prisma.smsLog.updateMany({ where: { id: sms.id, status: "queued" }, data: { status: "sending" } });
@@ -224,8 +283,11 @@ module.exports = {
   smsParts,
   TEMPLATES,
   EVENT_KEYS,
+  SALE_ITEMS,
   shopSmsSettings,
   fill,
+  saleItemsText,
+  withItems,
   queueSms,
   shopEvent,
   processQueue,

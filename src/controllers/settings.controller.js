@@ -53,7 +53,7 @@ exports.getMeta = async (req, res, next) => {
     return res.status(200).json({
       status: "success",
       data: {
-        store: { id: store.id, code: store.code, name: store.name, logo: store.logo, address: store.address, phone: store.phone, binNo: store.binNo, useVariants: store.useVariants, useSerials: store.useSerials, useUnitConversion: store.useUnitConversion, useSubCategories: store.useSubCategories, allowDue: store.allowDue, payMethodIds: shopMethodIds(store), shopType: store.shopType, district: store.district, thana: store.thana, setupPending: store.setupPending, smsBalance: store.smsBalance, companyId: store.companyId, companyName: store.company?.name, createdAt: store.createdAt },
+        store: { id: store.id, code: store.code, name: store.name, logo: store.logo, address: store.address, phone: store.phone, binNo: store.binNo, useVariants: store.useVariants, useSerials: store.useSerials, useUnitConversion: store.useUnitConversion, useSubCategories: store.useSubCategories, useExpiry: store.useExpiry, allowDue: store.allowDue, payMethodIds: shopMethodIds(store), shopType: store.shopType, district: store.district, thana: store.thana, setupPending: store.setupPending, smsBalance: store.smsBalance, companyId: store.companyId, companyName: store.company?.name, createdAt: store.createdAt },
         subscription: store.subscription,
         billing: {
           ...req.billing,
@@ -116,6 +116,8 @@ exports.updateStore = async (req, res, next) => {
     if (b.useUnitConversion !== undefined) data.useUnitConversion = !!b.useUnitConversion;
     // sub categories: turning it off only hides them – products keep theirs for when it is turned on again
     if (b.useSubCategories !== undefined) data.useSubCategories = !!b.useSubCategories;
+    // expiry dates: turning it off only hides them – lots keep theirs, and FEFO still uses them
+    if (b.useExpiry !== undefined) data.useExpiry = !!b.useExpiry;
     // POS: sell on due or not, and the payment methods the shop takes
     if (b.allowDue !== undefined) data.allowDue = !!b.allowDue;
     if (b.payMethodIds !== undefined) data.payMethodIds = cleanMethodIds(b.payMethodIds);
@@ -132,7 +134,7 @@ exports.updateStore = async (req, res, next) => {
     return res.status(200).json({
       status: "success",
       message: "Shop details saved",
-      data: { name: store.name, logo: store.logo, address: store.address, phone: store.phone, binNo: store.binNo, useVariants: store.useVariants, useSerials: store.useSerials, useUnitConversion: store.useUnitConversion, useSubCategories: store.useSubCategories, allowDue: store.allowDue, payMethodIds: shopMethodIds(store), shopType: store.shopType, district: store.district, thana: store.thana },
+      data: { name: store.name, logo: store.logo, address: store.address, phone: store.phone, binNo: store.binNo, useVariants: store.useVariants, useSerials: store.useSerials, useUnitConversion: store.useUnitConversion, useSubCategories: store.useSubCategories, useExpiry: store.useExpiry, allowDue: store.allowDue, payMethodIds: shopMethodIds(store), shopType: store.shopType, district: store.district, thana: store.thana },
     });
   } catch (error) {
     logger.error(`Store update error: ${error.message}`);
@@ -155,6 +157,8 @@ exports.getSmsSettings = async (req, res, next) => {
         balance: store.smsBalance,
         usedThisMonth: sentMonth._sum.parts || 0,
         live: settings.smsLive && smsService.isConfigured(),
+        // price of 1 SMS (Tk) set by the platform, for the "Buy SMS" form; null = not shown
+        rate: settings.smsRate != null ? Number(settings.smsRate) : null,
         settings: smsService.shopSmsSettings(store),
         defaults: smsService.TEMPLATES,
       },
@@ -164,7 +168,10 @@ exports.getSmsSettings = async (req, res, next) => {
   }
 };
 
-/** Body: { language, events: { sale, payment, daily_summary }, templates: { key: text | "" }, ownerPhone }. Empty template = default. */
+/**
+ * Body: { language, events: { sale, payment, daily_summary }, templates: { key: text | "" }, ownerPhone, saleItems }.
+ * Empty template = default. saleItems: "none" | "names" | "details" (products in the sale SMS).
+ */
 exports.updateSmsSettings = async (req, res, next) => {
   try {
     const b = req.body;
@@ -184,6 +191,7 @@ exports.updateSmsSettings = async (req, res, next) => {
       });
       next_.templates = t;
     }
+    if (b.saleItems !== undefined) next_.saleItems = smsService.SALE_ITEMS.includes(b.saleItems) ? b.saleItems : "none";
     if (b.ownerPhone !== undefined) {
       if (b.ownerPhone && !smsService.bdNumber(b.ownerPhone)) throw apiError.badRequest("Enter a valid mobile number for the daily summary");
       next_.ownerPhone = b.ownerPhone ? String(b.ownerPhone).trim() : "";
@@ -191,6 +199,59 @@ exports.updateSmsSettings = async (req, res, next) => {
     if (next_.events?.daily_summary && !next_.ownerPhone) throw apiError.badRequest("Enter the owner's mobile number for the daily summary");
     await prisma.store.update({ where: { id: req.storeId }, data: { smsSettings: next_ } });
     return res.status(200).json({ status: "success", message: "SMS settings saved", data: null });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/* ---------------- buying SMS ---------------- */
+// how a shop can pay the platform for SMS
+const SMS_PAY_METHODS = ["bKash", "Nagad", "Rocket", "Bank", "Cash"];
+
+/** This shop's SMS requests, newest first. */
+exports.getSmsRequests = async (req, res, next) => {
+  try {
+    const data = await prisma.smsRequest.findMany({ where: { storeId: req.storeId }, orderBy: { createdAt: "desc" }, take: 50 });
+    return res.status(200).json({ status: "success", data: data.map((r) => ({ ...r, amount: r.amount != null ? Number(r.amount) : null })) });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * Ask the platform for more SMS after paying it. Body: { quantity, amount?, method, reference?, note? }.
+ * The SMS are added when a platform admin approves the request (Admin console → SMS).
+ */
+exports.requestSms = async (req, res, next) => {
+  try {
+    const b = req.body;
+    const quantity = parseInt(b.quantity, 10);
+    if (!(quantity >= 1 && quantity <= 100000)) throw apiError.badRequest("Enter how many SMS you want");
+    const method = SMS_PAY_METHODS.find((m) => m.toLowerCase() === String(b.method || "").trim().toLowerCase());
+    if (!method) throw apiError.badRequest("Select how you paid");
+    const reference = b.reference ? String(b.reference).trim().slice(0, 80) : null;
+    if (method !== "Cash" && !reference) throw apiError.badRequest("Enter the transaction ID of your payment");
+    let amount = b.amount === undefined || b.amount === null || b.amount === "" ? null : Number(b.amount);
+    if (amount !== null && !(amount >= 0 && amount <= 10000000)) throw apiError.badRequest("Enter a valid amount");
+    if (amount === null) {
+      const settings = await getPlatformSettings();
+      if (settings.smsRate != null) amount = Math.round(quantity * Number(settings.smsRate) * 100) / 100;
+    }
+    const pending = await prisma.smsRequest.count({ where: { storeId: req.storeId, status: "pending" } });
+    if (pending >= 3) throw apiError.badRequest("You already have 3 requests waiting. Please wait until they are checked.");
+    const data = await prisma.smsRequest.create({
+      data: {
+        storeId: req.storeId,
+        quantity,
+        amount,
+        method,
+        reference,
+        note: b.note ? String(b.note).trim().slice(0, 300) : null,
+        createdById: req.user.id,
+      },
+    });
+    logger.info(`SMS request ${data.id}: ${quantity} SMS by ${req.user.id} (${req.storeId})`);
+    return res.status(201).json({ status: "success", message: "Request sent. The SMS are added once your payment is checked.", data });
   } catch (error) {
     next(error);
   }

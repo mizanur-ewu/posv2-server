@@ -1,4 +1,6 @@
-require("dotenv").config();
+// Always this folder's .env, whatever folder the server is started from (otherwise the SMS keys
+// and other settings are silently missing while the database, which Prisma loads itself, still works)
+require("dotenv").config({ path: require("path").join(__dirname, ".env") });
 // Business time zone first: "today", date-only fields and day-wise reports follow it
 process.env.TZ = process.env.TZ || "Asia/Dhaka";
 require("./src/cron/cronJobs"); // initialize all cron jobs

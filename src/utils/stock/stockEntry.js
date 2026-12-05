@@ -258,7 +258,13 @@ const createStock = async (work, payload) => {
     fail("Supplier not found");
   }
   await checkLines(work, lines);
-  if (payment && payment.amount > 0) await checkMethod(tx, payment.paymentMethodId);
+  if (payment && payment.amount > 0) {
+    await checkMethod(tx, payment.paymentMethodId);
+    // more than the entry is worth would silently become an advance: pay that on Supplier Payments instead
+    const sub = r2(lines.reduce((a, l) => a + r3(l.quantity) * r6(l.purchasePrice), 0));
+    const total = r2(sub + (sub * (Number(vatPercent) || 0)) / 100);
+    if (r2(payment.amount) > total + 0.005) fail(`Payment is more than the total (${total})`);
+  }
 
   const stock = await tx.stock.create({
     data: {
@@ -304,12 +310,25 @@ const createStock = async (work, payload) => {
         amount: r2(payment.amount),
         paymentMethodId: payment.paymentMethodId,
         date: toDate(stock.date),
-        remark: "Paid with stock entry",
+        remark: ENTRY_PAYMENT_REMARK,
         createdById: ctx.userId,
       },
     });
   }
   return stock;
+};
+
+/**
+ * The payment made in the stock entry form itself ("Paid with stock entry"). Editing the entry shows it
+ * and changes it in place; payments made later on Supplier Payments against the entry stay as they are.
+ * ("Paid while editing stock entry" is what older versions saved when an edit added a payment.)
+ */
+const ENTRY_PAYMENT_REMARK = "Paid with stock entry";
+const isEntryPayment = (p) => p.remark === ENTRY_PAYMENT_REMARK || p.remark === "Paid while editing stock entry";
+/** { amount, paymentMethodId, rows } of an entry's own payment, from the entry's payments. */
+const entryPaymentOf = (payments) => {
+  const rows = payments.filter(isEntryPayment).sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+  return { amount: r2(rows.reduce((a, p) => a + Number(p.amount), 0)), paymentMethodId: rows[0]?.paymentMethodId || null, rows };
 };
 
 /** Payments and supplier returns of an entry (for its totals). */
@@ -346,7 +365,6 @@ const updateStock = async (work, stockId, payload) => {
     fail("Supplier not found");
   }
   await checkLines(work, lines);
-  if (payment && payment.amount > 0) await checkMethod(tx, payment.paymentMethodId);
 
   const entry = await work.loadEntry(stockId);
   // IMEI / serial units are entered one by one: such an entry is not edited, it is deleted and entered again
@@ -379,15 +397,19 @@ const updateStock = async (work, stockId, payload) => {
     }
   });
 
-  // the new total can't drop below what is already paid / returned, and a payment can't exceed the due
+  // payment: what the entry form now says was paid with this entry (replaces the entry's own payment;
+  // amount 0 removes it). Left out: the entry's own payment stays as it is.
   const money = await entryMoney(tx, ctx.storeId, stockId, entry);
   const before = stockTotalsFrom({ stock, entryLots: entry, ...money });
+  const ownPay = entryPaymentOf(money.payments);
+  const newPay = payment ? r2(Math.max(0, Number(payment.amount) || 0)) : ownPay.amount;
+  if (payment && newPay > 0) await checkMethod(tx, payment.paymentMethodId);
+  // the new total can't drop below what is paid / returned
   const newSub = r2(lines.reduce((a, l) => a + r3(l.quantity) * r6(l.purchasePrice), 0));
   const newTotal = r2(newSub + (newSub * (Number(vatPercent) || 0)) / 100);
-  if (before.paid + before.returned > newTotal + 0.005) {
-    fail(`The new total ${newTotal} is less than what is already paid and returned (${r2(before.paid + before.returned)})`);
-  }
-  if (payment && payment.amount > r2(newTotal - before.paid - before.returned) + 0.005) fail("Payment is more than the due");
+  const otherPaid = r2(before.paid - ownPay.amount + before.returned); // Supplier Payments against this entry + returns
+  if (otherPaid > newTotal + 0.005) fail(`The new total ${newTotal} is less than what is already paid and returned (${otherPaid})`);
+  if (otherPaid + newPay > newTotal + 0.005) fail(`Payment is more than the total (${r2(newTotal - otherPaid)})`);
 
   own.filter((l) => !keep.has(l.id)).forEach((l) => work.deleteLot(l.id));
 
@@ -445,19 +467,32 @@ const updateStock = async (work, stockId, payload) => {
 
   // keep the entry's payments with the entry's supplier
   await tx.supplierPayment.updateMany({ where: { ...work.where, stockId }, data: { supplierId: updated.supplierId } });
-  if (payment && payment.amount > 0) {
-    await tx.supplierPayment.create({
-      data: {
-        ...work.tenant,
-        supplierId: updated.supplierId,
-        stockId,
-        amount: r2(payment.amount),
-        paymentMethodId: payment.paymentMethodId,
-        date: toDate(today()),
-        remark: "Paid while editing stock entry",
-        createdById: ctx.userId,
-      },
-    });
+  // the entry's own payment: changed in place (one row), not added as another payment
+  const changed = payment && (newPay !== ownPay.amount || ownPay.rows.length > 1 || (newPay > 0 && ownPay.paymentMethodId !== payment.paymentMethodId));
+  if (changed) {
+    const [first, ...extra] = ownPay.rows;
+    if (extra.length) await tx.supplierPayment.deleteMany({ where: { id: { in: extra.map((p) => p.id) } } });
+    if (newPay <= 0) {
+      if (first) await tx.supplierPayment.delete({ where: { id: first.id } });
+    } else if (first) {
+      await tx.supplierPayment.update({
+        where: { id: first.id },
+        data: { amount: newPay, paymentMethodId: payment.paymentMethodId, remark: ENTRY_PAYMENT_REMARK },
+      });
+    } else {
+      await tx.supplierPayment.create({
+        data: {
+          ...work.tenant,
+          supplierId: updated.supplierId,
+          stockId,
+          amount: newPay,
+          paymentMethodId: payment.paymentMethodId,
+          date: toDate(today()),
+          remark: ENTRY_PAYMENT_REMARK,
+          createdById: ctx.userId,
+        },
+      });
+    }
   }
   return updated;
 };
@@ -511,6 +546,7 @@ module.exports = {
   splitOutQty,
   lotMinQty,
   stockTotalsFrom,
+  entryPaymentOf,
   usedLotIds,
   stockChecks,
   stockDeleteBlockReason,

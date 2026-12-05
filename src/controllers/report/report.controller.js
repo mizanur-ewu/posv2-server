@@ -33,14 +33,17 @@ exports.getSalesReport = async (req, res, next) => {
     const days = {};
     invs.forEach((i) => {
       const k = dayjs(i.soldDate).format("YYYY-MM-DD");
-      days[k] ||= { date: k, invoices: 0, gross: 0, discount: 0, vat: 0, net: 0, returned: 0, paid: 0, due: 0, profit: 0 };
+      days[k] ||= { date: k, invoices: 0, gross: 0, discount: 0, roundOff: 0, vat: 0, net: 0, returned: 0, netAfterReturn: 0, paid: 0, due: 0, profit: 0 };
       const d = days[k];
       d.invoices += 1;
       d.gross = r2(d.gross + i.subtotal);
-      d.discount = r2(d.discount + i.totalDiscount);
+      // discounts given; the paisa a POS bill drops to whole taka are shown apart (roundOff), not as a discount
+      d.discount = r2(d.discount + i.totalDiscount - (i.roundOff || 0));
+      d.roundOff = r2(d.roundOff + (i.roundOff || 0));
       d.vat = r2(d.vat + i.vatAmount);
-      d.net = r2(d.net + i.totalAmount);
+      d.net = r2(d.net + i.totalAmount); // billed
       d.returned = r2(d.returned + i.returnedAmount);
+      d.netAfterReturn = r2(d.net - d.returned); // net sales: the same figure as the dashboard and the Profit tab
       d.paid = r2(d.paid + i.totalPaid - i.refundedAmount);
       d.due = r2(d.due + i.totalDue);
       d.profit = r2(d.profit + i.profit);

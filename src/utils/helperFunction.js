@@ -32,6 +32,17 @@ const normPhone = (p) => {
   return d.length === 13 && d.startsWith("880") ? d.slice(2) : d;
 };
 
+/**
+ * A Bangladesh mobile number as 01XXXXXXXXX (01[3-9] + 8 digits), or null when it isn't one.
+ * +880 / 880 in front, spaces and dashes are fine.
+ */
+const bdMobile = (p) => {
+  let d = String(p || "").replace(/[\s-]/g, "");
+  if (d.startsWith("+880")) d = d.slice(3);
+  else if (/^8801\d{9}$/.test(d)) d = d.slice(2);
+  return /^01[3-9]\d{8}$/.test(d) ? d : null;
+};
+
 const normEmail = (e) => String(e || "").trim().toLowerCase();
 
 /** Map of id → row. */
@@ -71,6 +82,7 @@ module.exports = {
   toDateTime,
   inRange,
   normPhone,
+  bdMobile,
   normEmail,
   indexBy,
   sumBy,

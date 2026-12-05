@@ -4,6 +4,7 @@ const {
   getInvoiceById,
   getInvoiceByNo,
   createPosInvoice,
+  updatePosInvoice,
   receivePayment,
   deleteInvoice,
 } = require("../controllers/invoice.controller");
@@ -16,6 +17,8 @@ router.get("/", authenticateJWT, authorizePermission("invoices", "customerDues")
 router.get("/byNo/:no", authenticateJWT, authorizePermission("invoices", "returns"), getInvoiceByNo);
 router.get("/:id", authenticateJWT, authorizePermission("invoices", "returns", "pos:create", "customerDues"), getInvoiceById);
 router.post("/pos", authenticateJWT, authorizePermission("pos:create"), createPosInvoice);
+// edit a POS sale (same number and date; old goods back to stock, new lines sold)
+router.put("/:id/pos", authenticateJWT, authorizePermission("invoices:edit"), updatePosInvoice);
 router.post("/:id/payment", authenticateJWT, authorizePermission("invoices", "customerDues:create"), receivePayment);
 router.delete("/:id", authenticateJWT, authorizePermission("invoices:delete"), deleteInvoice);
 

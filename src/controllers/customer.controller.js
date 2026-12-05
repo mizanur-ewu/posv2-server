@@ -1,7 +1,7 @@
 const { logger } = require("../utils/logger");
 const { prisma } = require("../config/db");
 const apiError = require("../utils/apiError");
-const { r2, tenant, indexBy } = require("../utils/helperFunction");
+const { r2, tenant, indexBy, bdMobile } = require("../utils/helperFunction");
 
 const CUSTOMER_TYPES = ["walk_in", "regular", "retailer"];
 
@@ -61,6 +61,12 @@ const customerFields = async (req, existing) => {
     status: b.status === "inactive" ? "inactive" : "active",
   };
   if (!clean.name) throw apiError.badRequest("Name is required");
+  // a new or changed phone must be a BD mobile number (kept as 01XXXXXXXXX); an old number left as it was is not checked
+  if (clean.phone && clean.phone !== (existing?.phone || null)) {
+    const mobile = bdMobile(clean.phone);
+    if (!mobile) throw apiError.badRequest("Enter a mobile number like 01712345678");
+    clean.phone = mobile;
+  }
   if (!CUSTOMER_TYPES.includes(clean.customerType)) throw apiError.badRequest("Select the customer type");
   if (clean.areaId && !(await prisma.area.findFirst({ where: { ...where, id: clean.areaId } }))) throw apiError.badRequest("Area not found");
   if (clean.routeId && !(await prisma.route.findFirst({ where: { ...where, id: clean.routeId } }))) throw apiError.badRequest("Route not found");

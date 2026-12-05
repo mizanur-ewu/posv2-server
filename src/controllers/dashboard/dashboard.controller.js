@@ -33,7 +33,8 @@ const salesTotals = (invs) => {
   return {
     invoices: invs.length,
     gross: sum(invs, "subtotal"),
-    discount: sum(invs, "totalDiscount"), // line + bill discounts + voucher
+    discount: sum(invs, (i) => i.totalDiscount - (i.roundOff || 0)), // line + bill discounts + voucher
+    roundOff: sum(invs, "roundOff"), // POS paisa dropped to whole taka: not a discount given
     vat: sum(invs, "vatAmount"),
     net,
     returned,
@@ -108,16 +109,19 @@ exports.getDashboard = async (req, res, next) => {
     const byChannel = CHANNELS.map((c) => ({ channel: c, ...salesTotals(invs.filter((i) => i.channel === c)) })).filter((c) => c.invoices > 0 || channelOpen(c.channel));
 
     const prod = {};
-    invoices.forEach((i) =>
+    invoices.forEach((i) => {
+      // the bill discount (and paisa dropped) is spread over the lines, as on the Profit report, so both show the same profit
+      const billDisc = i.totalDiscount - i.details.reduce((a, d) => a + d.discountAmount, 0);
+      const lineSum = i.details.reduce((a, d) => a + d.total, 0) || 1;
       i.details.forEach((d) => {
         const k = d.stockSummaryId;
         const net = d.salesQuantity - d.returnedQuantity;
         prod[k] ||= { skuId: k, sku: L.skuCode(k), ...L.pInfo(d.productId), qty: 0, amount: 0, cost: 0 };
         prod[k].qty += net;
-        prod[k].amount += d.salesQuantity ? d.total * (net / d.salesQuantity) : 0;
+        prod[k].amount += d.salesQuantity ? (d.total - (billDisc * d.total) / lineSum) * (net / d.salesQuantity) : 0;
         prod[k].cost += net * d.purchasePrice;
-      }),
-    );
+      });
+    });
     const topProducts = Object.values(prod)
       .map((p) => ({ ...p, qty: r3(p.qty), amount: r2(p.amount), cost: r2(p.cost), profit: r2(p.amount - p.cost) }))
       .filter((p) => p.qty > 0)
@@ -229,8 +233,17 @@ exports.getDashboard = async (req, res, next) => {
 
     let payable = null;
     if (can("supplierPayments") || can("stock")) {
-      const rows = (await supplierDueRows(prisma, storeId)).filter((s) => s.due > 0.004).sort((a, b) => b.due - a.due);
-      payable = { total: sum(rows, "due"), suppliers: rows.length, top: rows.slice(0, 6).map((s) => ({ id: s.id, name: s.name, phone: s.phone, purchase: s.purchase, paid: s.paid, due: s.due })) };
+      const all = await supplierDueRows(prisma, storeId);
+      const rows = all.filter((s) => s.due > 0.004).sort((a, b) => b.due - a.due);
+      // suppliers paid ahead (due < 0): shown too, not hidden behind "all suppliers are paid"
+      const ahead = all.filter((s) => s.due < -0.004).sort((a, b) => a.due - b.due);
+      const view = (s) => ({ id: s.id, name: s.name, phone: s.phone, opening: s.opening, purchase: s.purchase, returned: s.returned, paid: s.paid, due: s.due, advance: s.advance });
+      payable = {
+        total: sum(rows, "due"),
+        suppliers: rows.length,
+        top: rows.slice(0, 6).map(view),
+        advance: { total: sum(ahead, "advance"), suppliers: ahead.length, top: ahead.slice(0, 6).map(view) },
+      };
     }
 
     let staffDue = null;

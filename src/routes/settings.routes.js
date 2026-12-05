@@ -6,6 +6,8 @@ const {
   getSmsSettings,
   updateSmsSettings,
   getSmsLog,
+  getSmsRequests,
+  requestSms,
   sendTestSms,
   createRole,
   updateRole,
@@ -31,6 +33,9 @@ router.get("/sms", authenticateJWT, authorizePermission("settings"), getSmsSetti
 router.patch("/sms", authenticateJWT, authorizePermission("settings:edit"), updateSmsSettings);
 router.get("/sms/log", authenticateJWT, authorizePermission("settings"), getSmsLog);
 router.post("/sms/test", authenticateJWT, authorizePermission("settings:edit"), sendTestSms);
+// buy SMS: the shop asks, a platform admin approves (Admin console → SMS)
+router.get("/sms/requests", authenticateJWT, authorizePermission("settings"), getSmsRequests);
+router.post("/sms/requests", authenticateJWT, authorizePermission("settings:edit"), requestSms);
 router.get("/billing", authenticateJWT, authorizePermission("settings"), getBillingHistory);
 
 router.post("/role", authenticateJWT, authorizePermission("settings:edit"), createRole);

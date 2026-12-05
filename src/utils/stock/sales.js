@@ -1,7 +1,7 @@
 const dayjs = require("dayjs");
 const { r2, r3, r6, toDate, ymd } = require("../helperFunction");
 const { fail, lotAvailable, allocate, nextNo } = require("./stockWork");
-const { takeSerials, markSold, backInStock } = require("./serials");
+const { takeSerials, markSold, backInStock, checkUnnamed } = require("./serials");
 const { CASH } = require("./constants");
 const { loadConverter } = require("../units");
 
@@ -29,6 +29,10 @@ const checkMethods = async (tx, ids) => {
  * Payments: { paymentMethodId, amount, reference? } (reference = bKash / card transaction id).
  * Only cash can be more than the bill (the rest is change handed back); other methods are applied
  * first. allowDue = false: the bill must be paid in full.
+ *
+ * replace: { id, invoiceNo, paidLater } – an edited POS sale is written back into its own invoice (same number,
+ * date and seller) instead of a new one; updateInvoice has already put its old goods back. paidLater: due
+ * collected after the sale, which stays and counts as paid.
  */
 const createInvoice = async (work, payload) => {
   const { tx, ctx } = work;
@@ -50,7 +54,9 @@ const createInvoice = async (work, payload) => {
     fromSettlement = false,
     wholeTaka = false,
     allowDue = true,
+    replace = null,
   } = payload;
+  const paidLater = r2(replace?.paidLater || 0);
 
   if (!lines.length) fail("Invoice has no lines");
   const issue = issueId ? await work.loadIssue(issueId) : null;
@@ -104,15 +110,19 @@ const createInvoice = async (work, payload) => {
     return { ln, sku, picks, su };
   });
 
-  // IMEI / serial products: the units sold are named on the line
+  // IMEI / serial products: the units sold may be named on the line (IMEI is optional); units without one
+  // must be units that have no IMEI in the register
   const serialRows = [];
+  const unnamed = new Map();
   for (const { ln, sku } of plan) {
     const product = work.product(sku.productId);
     if (!product?.trackSerial) continue;
     if (issue) fail(`${work.pName(product.id)} has IMEI / serial numbers: sell it from POS, not through a sales out`);
     const rows = await takeSerials(tx, ctx, { product: { ...product, name: work.pName(product.id) }, serials: ln.serials, quantity: ln.quantity });
-    serialRows.push({ rows, product });
+    if (rows.length) serialRows.push({ rows, product });
+    unnamed.set(product.id, (unnamed.get(product.id) || 0) + Number(ln.quantity) - rows.length);
   }
+  for (const [productId, n] of unnamed) await checkUnnamed(work, productId, n);
 
   // 2) build invoice lines and move the stock
   const details = [];
@@ -176,9 +186,12 @@ const createInvoice = async (work, payload) => {
   const taxable = Math.max(0, inv.subtotal - inv.totalDiscount);
   inv.vatAmount = r2((taxable * inv.vatPercent) / 100);
   inv.totalAmount = r2(taxable + inv.vatAmount);
+  inv.roundOff = 0;
   if (wholeTaka) {
     const whole = Math.floor(inv.totalAmount + 0.000001);
-    inv.totalDiscount = r2(inv.totalDiscount + (inv.totalAmount - whole));
+    // the paisa dropped stay in totalDiscount (the totals add up) and are kept apart in roundOff: not a discount given
+    inv.roundOff = r2(inv.totalAmount - whole);
+    inv.totalDiscount = r2(inv.totalDiscount + inv.roundOff);
     inv.totalAmount = whole;
   }
 
@@ -186,14 +199,17 @@ const createInvoice = async (work, payload) => {
   const given = payments.map((p) => ({ ...p, amount: r2(Number(p.amount) || 0) })).filter((p) => p.amount > 0);
   const paidTotal = r2(given.reduce((a, p) => a + p.amount, 0));
   const nonCash = r2(given.filter((p) => p.paymentMethodId !== CASH).reduce((a, p) => a + p.amount, 0));
-  if (nonCash > inv.totalAmount + 0.001) fail("Only cash can be more than the bill. Lower the bKash / card amount.");
-  if (paidTotal + 0.001 < inv.totalAmount) {
+  if (paidLater > inv.totalAmount + 0.001) fail(`Due of ${paidLater} was already collected on this sale, more than the new total ${inv.totalAmount}`);
+  // what is still to pay at the sale (an edited sale: less what was collected later)
+  const billNow = r2(inv.totalAmount - paidLater);
+  if (nonCash > billNow + 0.001) fail("Only cash can be more than the bill. Lower the bKash / card amount.");
+  if (paidTotal + 0.001 < billNow) {
     if (channel === "pos" && !soldToId) fail("Walk-in customer must pay the full amount");
     if (!allowDue) fail("This shop doesn't sell on due. Take the full amount.");
   }
 
   // other methods first, cash last: what is over the bill is cash handed back as change
-  let toApply = Math.min(paidTotal, inv.totalAmount);
+  let toApply = Math.min(paidTotal, billNow);
   const paymentRows = [];
   [...given.filter((p) => p.paymentMethodId !== CASH), ...given.filter((p) => p.paymentMethodId === CASH)].forEach((p) => {
     const amt = r2(Math.min(p.amount, toApply));
@@ -211,9 +227,27 @@ const createInvoice = async (work, payload) => {
       });
     }
   });
-  inv.totalPaid = r2(paymentRows.reduce((a, p) => a + p.amount, 0));
-  inv.changeReturned = r2(Math.max(0, paidTotal - inv.totalAmount));
+  inv.totalPaid = r2(paymentRows.reduce((a, p) => a + p.amount, 0) + paidLater);
+  inv.changeReturned = r2(Math.max(0, paidTotal - billNow));
   inv.totalDue = recalcDue(inv);
+
+  if (replace) {
+    const updated = await tx.salesInvoice.update({
+      where: { id: replace.id },
+      data: {
+        ...inv,
+        soldToId,
+        remark: remark || "",
+        details: { create: details },
+        payments: { create: paymentRows },
+      },
+      include: { details: { orderBy: { line: "asc" } }, payments: { orderBy: { line: "asc" } } },
+    });
+    for (const { rows, product } of serialRows) {
+      await markSold(tx, rows, { invoiceId: updated.id, customerId: soldToId, soldAt: when, warrantyMonths: product.warrantyMonths || 0 });
+    }
+    return updated;
+  }
 
   const created = await tx.salesInvoice.create({
     data: {
@@ -281,6 +315,55 @@ const invoiceDeleteBlockReason = (inv, { issueNo, orderNo } = {}) => {
   return null;
 };
 
+/** Why a sale can't be edited, or null: as for deleting, and not once goods came back from it. */
+const invoiceEditBlockReason = (inv, { issueNo, orderNo, returns = 0 } = {}) => {
+  const r = invoiceDeleteBlockReason(inv, { issueNo, orderNo });
+  if (r) return r.replace("can be deleted", "can be edited");
+  if (returns > 0 || inv.returnedAmount > 0) return "Goods were returned from this sale, so it can't be edited. Make another return or a new sale instead.";
+  return null;
+};
+
+/**
+ * Edit a POS sale: its goods go back to their lots (and IMEIs back in stock), then the new lines are sold
+ * into the same invoice – same number, date and seller – with the same checks as a new sale. Payments taken
+ * at the sale are replaced by the new ones; due collected later stays (its customer can't change then).
+ * payload: as createInvoice for POS (soldToId, lines, billDiscount, vatPercent, payments).
+ */
+const updateInvoice = async (work, invoiceId, payload) => {
+  const { tx } = work;
+  const inv = await tx.salesInvoice.findFirst({ where: { ...work.where, id: invoiceId }, include: { details: true, payments: true } });
+  if (!inv) fail("Invoice not found");
+  const returns = await tx.salesReturn.count({ where: { ...work.where, invoiceId } });
+  const reason = invoiceEditBlockReason(inv, { returns });
+  if (reason) fail(`${inv.invoiceNo}: ${reason}`);
+  const later = inv.payments.filter((p) => p.dueCollection);
+  const paidLater = r2(later.reduce((a, p) => a + p.amount, 0));
+  if (later.length && (payload.soldToId || null) !== (inv.soldToId || null)) {
+    fail(`Due was collected on ${inv.invoiceNo} after the sale, so its customer can't change`);
+  }
+
+  // 1) the old goods go back to the same lots, its IMEIs back in stock
+  await work.loadLots(inv.details.map((d) => d.stockDetailsId));
+  inv.details.forEach((d) => {
+    const lot = work.lot(d.stockDetailsId);
+    if (lot) lot.soldQuantity = r3(Math.max(0, lot.soldQuantity - d.salesQuantity));
+    work.recalc(d.stockSummaryId);
+  });
+  await backInStock(tx, { ...work.where, invoiceId, status: "sold" });
+  await tx.invoiceDetails.deleteMany({ where: { salesInvoiceId: inv.id } });
+  await tx.customerPayment.deleteMany({ where: { salesInvoiceId: inv.id, dueCollection: false } });
+
+  // 2) the new lines, sold into the same invoice
+  return createInvoice(work, {
+    ...payload,
+    channel: "pos",
+    wholeTaka: true,
+    soldDate: inv.soldDate,
+    remark: inv.remark,
+    replace: { id: inv.id, invoiceNo: inv.invoiceNo, paidLater },
+  });
+};
+
 /**
  * Delete a POS sale for good. What is still sold goes back to the same lots; its payments and
  * customer returns go with it.
@@ -336,10 +419,17 @@ const createReturn = async (work, { invoiceId, lines = [], paymentMethodId, reas
     if (q > left + 0.0005) fail("Return qty is more than sold qty");
     const product = work.product(d.productId);
     if (product?.trackSerial) {
+      // IMEI is optional: the units that came back without one must have been sold without one
       const list = (Array.isArray(l.serials) ? l.serials : []).map((s) => String(s).trim()).filter(Boolean);
-      if (list.length !== q) fail(`${work.pName(d.productId)}: choose the ${q} IMEI / serial number(s) that came back`);
+      if (list.length > q) fail(`${work.pName(d.productId)}: ${list.length} IMEI / serial number(s) for ${q} unit(s)`);
       const rows = await tx.serialNumber.findMany({ where: { ...work.where, invoiceId: inv.id, productId: d.productId, status: "sold", serial: { in: list, mode: "insensitive" } } });
       if (rows.length !== list.length) fail(`${work.pName(d.productId)}: an IMEI / serial was not sold on this invoice`);
+      if (list.length < q) {
+        const soldLeft = inv.details.filter((x) => x.productId === d.productId).reduce((a, x) => a + x.salesQuantity - x.returnedQuantity, 0);
+        const named = await tx.serialNumber.count({ where: { ...work.where, invoiceId: inv.id, productId: d.productId, status: "sold" } });
+        const free = Math.max(0, Math.round(soldLeft - named));
+        if (q - list.length > free) fail(`${work.pName(d.productId)}: choose the IMEI / serial number(s) that came back`);
+      }
       returnedSerials.push(...rows.map((r) => r.id));
     }
     const amount = r2((d.total / d.salesQuantity) * q * payFactor);
@@ -394,6 +484,8 @@ const createReturn = async (work, { invoiceId, lines = [], paymentMethodId, reas
 };
 
 module.exports = {
+  updateInvoice,
+  invoiceEditBlockReason,
   recalcDue,
   createInvoice,
   receivePayment,

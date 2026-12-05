@@ -1,7 +1,7 @@
-const { r2, r3, indexBy } = require("./helperFunction");
+const { r2, r3, r6, indexBy } = require("./helperFunction");
 const { lotAvailable } = require("./stock/stockWork");
 const { issueSkuSummary } = require("./stock/dealer");
-const { invoiceDeleteBlockReason } = require("./stock/sales");
+const { invoiceDeleteBlockReason, invoiceEditBlockReason } = require("./stock/sales");
 
 /**
  * Builds the response shapes the frontend works with (product names, units, customer names …
@@ -95,6 +95,12 @@ const lotsBySku = (lots) => {
 };
 
 /* ---------------- SKU ---------------- */
+/** Average purchase price of the units still in these lots (0 when none). */
+const unitCostOf = (lots) => {
+  const q = lots.reduce((a, l) => a + Math.max(0, lotAvailable(l)), 0);
+  return q > 0 ? r6(lots.reduce((a, l) => a + Math.max(0, lotAvailable(l)) * l.purchasePrice, 0) / q) : 0;
+};
+
 const skuView = (L, sku, lots = []) => {
   const p = L.products.get(sku.productId);
   const activeLots = lots.filter((l) => lotAvailable(l) > 0);
@@ -112,6 +118,8 @@ const skuView = (L, sku, lots = []) => {
     nearestExpiry,
     stockValueCost: r2(activeLots.reduce((a, l) => a + lotAvailable(l) * l.purchasePrice, 0)),
     stockValueSale: r2(sku.stockQuantity * sku.sellingPrice),
+    // average cost of one product unit in stock (POS warns when a price goes below it)
+    unitCost: unitCostOf(activeLots),
   };
 };
 
@@ -167,6 +175,9 @@ const invoiceViews = async (client, L, invoices, { withDetails = false } = {}) =
     // sales without VAT, after returns (returns carry their VAT share)
     const exVat = inv.totalAmount > 0 ? (inv.totalAmount - inv.vatAmount) / inv.totalAmount : 1;
     v.profit = r2((inv.totalAmount - inv.returnedAmount) * exVat - v.cost);
+    // Sales History → Edit (opens the sale on the POS page) – null when it can be edited
+    v.editBlockReason = invoiceEditBlockReason(inv, { issueNo: v.issueNo, orderNo: v.orderNo });
+    v.deleteBlockReason = invoiceDeleteBlockReason(inv, { issueNo: v.issueNo, orderNo: v.orderNo });
     if (withDetails) {
       v.details = details.map((d) => {
         const sku = L.skus.get(d.stockSummaryId);
@@ -179,6 +190,7 @@ const invoiceViews = async (client, L, invoices, { withDetails = false } = {}) =
         const k = `${d.stockSummaryId}|${d.unitPrice}|${d.saleUnitCode || ""}|${d.salePrice ?? ""}`;
         g[k] ||= {
           key: k,
+          skuId: d.stockSummaryId,
           productId: d.productId,
           productName: d.productName,
           unit: d.unit,
@@ -215,7 +227,6 @@ const invoiceViews = async (client, L, invoices, { withDetails = false } = {}) =
       });
       v.payments = (inv.payments || []).map((p) => ({ ...p, method: L.method(p.paymentMethodId) }));
       v.returns = returns.filter((r) => r.invoiceId === inv.id);
-      v.deleteBlockReason = invoiceDeleteBlockReason(inv, { issueNo: v.issueNo, orderNo: v.orderNo });
     }
     return v;
   });

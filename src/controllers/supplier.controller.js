@@ -3,6 +3,7 @@ const { prisma } = require("../config/db");
 const apiError = require("../utils/apiError");
 const { r2, toDate, tenant, indexBy } = require("../utils/helperFunction");
 const { stockTotalsFrom } = require("../utils/stock/stockEntry");
+const { supplierBalances } = require("../utils/stock/supplierBalance");
 
 const supplierFields = (body) => {
   const clean = {
@@ -89,25 +90,11 @@ const stockEntryTotals = async (client, storeId, stocks) => {
   return (s) => stockTotalsFrom({ stock: s, entryLots: lotsOf.get(s.id) || [], payments: [], returns: [] }).total;
 };
 
-/** Purchase, returns, payments and due per supplier (also used by the dashboard). */
-const supplierDueRows = async (client, storeId) => {
-  const where = { storeId };
-  const [suppliers, stocks, payments, returns] = await Promise.all([
-    client.supplier.findMany({ where, orderBy: { name: "asc" } }),
-    client.stock.findMany({ where }),
-    client.supplierPayment.findMany({ where }),
-    client.stockAdjustment.findMany({ where: { ...where, adjustmentType: "supplier_return" } }),
-  ]);
-  const stockTotal = await stockEntryTotals(client, storeId);
-  return suppliers.map((sup) => {
-    const own = stocks.filter((s) => s.supplierId === sup.id);
-    const purchase = r2(own.reduce((a, s) => a + stockTotal(s), 0));
-    const paid = r2(payments.filter((p) => p.supplierId === sup.id).reduce((a, p) => a + p.amount, 0));
-    const returned = r2(returns.filter((a) => a.supplierId === sup.id).reduce((a, x) => a + x.amount, 0));
-    const opening = r2(sup.openingDue || 0);
-    return { ...sup, opening, purchase, returned, paid, due: r2(opening + purchase - returned - paid), entries: own.length };
-  });
-};
+/**
+ * Purchase, returns, payments, due and advance per supplier (also used by the dashboard).
+ * Comes from supplierBalances, like every other screen that shows a supplier's due.
+ */
+const supplierDueRows = async (client, storeId) => [...(await supplierBalances(client, storeId)).suppliers.values()];
 
 /** Purchase, returns, payments and due per supplier. */
 exports.getSupplierDues = async (req, res, next) => {
@@ -120,18 +107,38 @@ exports.getSupplierDues = async (req, res, next) => {
   }
 };
 
-/** Pay a supplier, against a stock entry (stockId) or against the old due. */
+/** One supplier's due and advance (due < 0: the supplier holds an advance). */
+exports.getSupplierBalance = async (req, res, next) => {
+  try {
+    const row = (await supplierBalances(prisma, req.storeId, { supplierIds: [req.params.id] })).suppliers.get(req.params.id);
+    if (!row) throw apiError.notFound("Supplier not found");
+    const { id, name, opening, purchase, returned, paid, due, advance } = row;
+    return res.status(200).json({ status: "success", data: { id, name, opening, purchase, returned, paid, due, advance } });
+  } catch (error) {
+    logger.error(`Supplier balance error: ${error.message}`);
+    next(error);
+  }
+};
+
+/**
+ * Pay a supplier, against a stock entry (stockId) or against the old due.
+ * Like "Collect due" for customers, the amount can't be more than what is owed: an entry's payment
+ * at most its due, an old-due payment at most the supplier's due. Paying more than the supplier's
+ * due is only taken when the user said so (advance: true) – the extra stays with the supplier as
+ * an advance and pays the next stock entries.
+ */
 exports.addSupplierPayment = async (req, res, next) => {
   try {
-    const { supplierId, stockId, amount, paymentMethodId, date, remark } = req.body;
+    const { supplierId, stockId, amount, paymentMethodId, date, remark, advance } = req.body;
     const amt = r2(amount);
     if (!(amt > 0)) throw apiError.badRequest("Enter an amount");
     if (!paymentMethodId || !(await prisma.paymentMethod.findUnique({ where: { id: paymentMethodId } }))) {
       throw apiError.badRequest("Select a payment method");
     }
     let supplier = supplierId || null;
+    let stock = null;
     if (stockId) {
-      const stock = await prisma.stock.findFirst({ where: { id: stockId, storeId: req.storeId } });
+      stock = await prisma.stock.findFirst({ where: { id: stockId, storeId: req.storeId } });
       if (!stock) throw apiError.notFound("Stock entry not found");
       supplier = supplier || stock.supplierId;
     }
@@ -139,6 +146,23 @@ exports.addSupplierPayment = async (req, res, next) => {
       throw apiError.notFound("Supplier not found");
     }
     if (!supplier && !stockId) throw apiError.badRequest("Select a supplier");
+
+    const bal = await supplierBalances(prisma, req.storeId, stock && !stock.supplierId ? {} : { supplierIds: [supplier] });
+    if (stock) {
+      // what this entry still owes, after returns and older payments to the supplier
+      const entryDue = r2(bal.entries.get(stock.id)?.due ?? 0);
+      if (entryDue <= 0.004) throw apiError.badRequest(`${stock.code} is already paid`);
+      if (amt > entryDue + 0.004) throw apiError.badRequest(`Amount is more than the due of ${stock.code} (${entryDue})`);
+    } else {
+      const due = r2(bal.suppliers.get(supplier)?.due ?? 0);
+      if (amt > Math.max(0, due) + 0.004 && advance !== true) {
+        throw apiError.badRequest(
+          due > 0
+            ? `Amount is more than the due (${due}). Tick "Keep the extra as advance" to pay more.`
+            : `Nothing is due to this supplier${due < 0 ? ` (they already hold your advance of ${r2(-due)})` : ""}. Tick "Keep the extra as advance" to pay in advance.`,
+        );
+      }
+    }
 
     const payment = await prisma.supplierPayment.create({
       data: {
@@ -155,6 +179,67 @@ exports.addSupplierPayment = async (req, res, next) => {
     return res.status(201).json({ status: "success", message: "Payment recorded successfully", data: payment });
   } catch (error) {
     logger.error(`Supplier payment error: ${error.message}`);
+    next(error);
+  }
+};
+
+/**
+ * Change a supplier payment (amount, method, date, remark), e.g. from the supplier ledger. Same limits as
+ * a new payment, counted without this payment: an entry's payment at most that entry's due, an old-due
+ * payment above the supplier's due only with advance: true. A payment made in the stock entry form keeps
+ * its remark (the entry's edit page finds it by that).
+ */
+exports.updateSupplierPayment = async (req, res, next) => {
+  try {
+    const p = await prisma.supplierPayment.findFirst({ where: { id: req.params.id, storeId: req.storeId } });
+    if (!p) throw apiError.notFound("Payment not found");
+    const { amount, paymentMethodId, date, remark, advance } = req.body;
+    const amt = r2(amount);
+    if (!(amt > 0)) throw apiError.badRequest("Enter an amount");
+    if (!paymentMethodId || !(await prisma.paymentMethod.findUnique({ where: { id: paymentMethodId } }))) {
+      throw apiError.badRequest("Select a payment method");
+    }
+    if (!date) throw apiError.badRequest("Select a date");
+    const old = r2(Number(p.amount));
+    const bal = await supplierBalances(prisma, req.storeId, p.stockId && !p.supplierId ? {} : { supplierIds: [p.supplierId] });
+    if (p.stockId) {
+      const stock = await prisma.stock.findUnique({ where: { id: p.stockId }, select: { code: true } });
+      const entryDue = r2((bal.entries.get(p.stockId)?.due ?? 0) + old);
+      if (amt > entryDue + 0.004) throw apiError.badRequest(`Amount is more than the due of ${stock?.code || "the stock entry"} (${entryDue})`);
+    } else {
+      const due = r2((bal.suppliers.get(p.supplierId)?.due ?? 0) + old);
+      if (amt > Math.max(0, due) + 0.004 && advance !== true) {
+        throw apiError.badRequest(`Amount is more than the due (${Math.max(0, due)})`);
+      }
+    }
+    const entryPayment = ["Paid with stock entry", "Paid while editing stock entry"].includes(p.remark);
+    const payment = await prisma.supplierPayment.update({
+      where: { id: p.id },
+      data: {
+        amount: amt,
+        paymentMethodId,
+        date: toDate(date),
+        ...(entryPayment ? {} : { remark: remark ? String(remark).trim() : null }),
+      },
+    });
+    logger.info(`Supplier payment ${p.id} changed ${old} → ${amt} by ${req.user.id}`);
+    return res.status(200).json({ status: "success", message: "Payment updated", data: payment });
+  } catch (error) {
+    logger.error(`Supplier payment update error: ${error.message}`);
+    next(error);
+  }
+};
+
+/** Delete a supplier payment: what it paid is owed again. */
+exports.deleteSupplierPayment = async (req, res, next) => {
+  try {
+    const p = await prisma.supplierPayment.findFirst({ where: { id: req.params.id, storeId: req.storeId } });
+    if (!p) throw apiError.notFound("Payment not found");
+    await prisma.supplierPayment.delete({ where: { id: p.id } });
+    logger.info(`Supplier payment ${p.id} (${p.amount}) deleted by ${req.user.id}`);
+    return res.status(200).json({ status: "success", message: "Payment deleted", data: { id: p.id } });
+  } catch (error) {
+    logger.error(`Supplier payment delete error: ${error.message}`);
     next(error);
   }
 };

@@ -138,7 +138,7 @@ const money = (v, label) => {
 
 /**
  * Save what the owner kept in the setup assistant.
- * Body: { shopType?, useVariants?, useSerials?, useUnitConversion?, useSubCategories?, allowDue?, payMethodIds?, units: [{ name, code }], categories: [name], brands: [name],
+ * Body: { shopType?, useVariants?, useSerials?, useUnitConversion?, useSubCategories?, useExpiry?, allowDue?, payMethodIds?, units: [{ name, code }], categories: [name], brands: [name],
  *         subCategories: [{ name, category }] (only kept while the shop option is on),
  *         expenseCategories: [name], suppliers: [{ name, phone }],
  *         products: [{ name, category, subCategory, brand, unit, purchasePrice, sellingPrice, trackSerial, warrantyMonths }] }
@@ -184,6 +184,7 @@ exports.applySetup = async (req, res, next) => {
         if (b.useSerials !== undefined) data.useSerials = !!b.useSerials;
         if (b.useUnitConversion !== undefined) data.useUnitConversion = !!b.useUnitConversion;
         if (b.useSubCategories !== undefined) data.useSubCategories = !!b.useSubCategories;
+        if (b.useExpiry !== undefined) data.useExpiry = !!b.useExpiry;
         if (b.allowDue !== undefined) data.allowDue = !!b.allowDue;
         if (b.payMethodIds !== undefined) data.payMethodIds = cleanMethodIds(b.payMethodIds);
         const store = await tx.store.update({ where: { id: req.storeId }, data });

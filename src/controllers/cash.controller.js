@@ -69,6 +69,21 @@ const buildDay = async (storeId, userId, date) => {
   };
 };
 
+/**
+ * GET /cash/drawer → the cash the signed-in user's drawer should hold right now (Day close's
+ * "Should be in the drawer" for today). Screens that pay out cash warn when a payment is more than this.
+ */
+exports.getDrawer = async (req, res, next) => {
+  try {
+    const date = dayjs().format("YYYY-MM-DD");
+    const day = await buildDay(req.storeId, req.user.id, date);
+    return res.status(200).json({ status: "success", data: { date, expectedCash: day.expectedCash } });
+  } catch (error) {
+    logger.error(`Cash drawer error: ${error.message}`);
+    next(error);
+  }
+};
+
 /** GET /cash/closing/day?date=&userId= → the saved closing, or the draft to count against. */
 exports.getDay = async (req, res, next) => {
   try {

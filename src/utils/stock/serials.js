@@ -1,12 +1,14 @@
 const dayjs = require("dayjs");
 const { toDate } = require("../helperFunction");
-const { fail } = require("./stockWork");
+const { fail, lotAvailable } = require("./stockWork");
 
 /**
  * IMEI / serial register for products with `trackSerial`.
  * Costing stays FIFO by lot; this register says which exact units are in the shop, sold to whom
- * (with warranty) or gone (damaged / lost / back to supplier). In-stock serials of a product always
- * equal its stock in hand: every stock entry, sale, return and adjustment of such a product names its serials.
+ * (with warranty) or gone (damaged / lost / back to supplier).
+ * IMEIs are optional (not every shop has a scanner): a movement names up to its quantity of them, the rest
+ * are units without an IMEI. In-stock serials of a product are never more than its stock in hand, so a unit
+ * that has an IMEI is sold / taken out by naming it once only those are left (see checkUnnamed).
  */
 
 /** Typed / scanned serials → trimmed, no blanks, no repeats (repeats are an error). */
@@ -21,11 +23,33 @@ const cleanSerials = (list, productName) => {
   return out;
 };
 
-/** Whole number of units, equal to the number of serials. */
+/** Whole number of units; up to that many serials (the rest have none). */
 const needCount = (qty, serials, productName) => {
   const q = Number(qty);
   if (!Number.isInteger(q)) fail(`${productName}: IMEI / serial products are counted in whole units`);
-  if (serials.length !== q) fail(`${productName}: enter ${q} IMEI / serial number(s), ${serials.length} given`);
+  if (serials.length > q) fail(`${productName}: ${serials.length} IMEI / serial number(s) for ${q} unit(s)`);
+};
+
+/**
+ * `unnamed` units of a product leave without an IMEI: there must be that many units in hand that have
+ * no IMEI in the register (stock in hand − in-stock IMEIs), else the IMEI of the others must be chosen.
+ * Run before the lots are changed.
+ */
+const checkUnnamed = async (work, productId, unnamed) => {
+  if (!(unnamed > 0)) return;
+  const { tx } = work;
+  const skus = await tx.stockSummary.findMany({ where: { ...work.where, productId }, select: { id: true } });
+  await work.loadSkus(skus.map((s) => s.id));
+  const inHand = skus.reduce((a, s) => a + work.skuLots(s.id).reduce((b, l) => b + Math.max(0, lotAvailable(l)), 0), 0);
+  const withImei = await tx.serialNumber.count({ where: { ...work.where, productId, status: "in_stock" } });
+  const free = Math.max(0, Math.round(inHand - withImei));
+  if (unnamed > free) {
+    fail(
+      free > 0
+        ? `${work.pName(productId)}: only ${free} unit(s) have no IMEI / serial, choose the IMEI of the others`
+        : `${work.pName(productId)}: every unit in stock has an IMEI / serial, choose which one`,
+    );
+  }
 };
 
 /**
@@ -48,7 +72,7 @@ const addSerials = async (tx, ctx, { product, serials, quantity, stockId = null,
   return list;
 };
 
-/** The in-stock serial rows for `serials` of one product; exactly `quantity` of them. */
+/** The in-stock serial rows for `serials` of one product; up to `quantity` of them (check the rest with checkUnnamed). */
 const takeSerials = async (tx, ctx, { product, serials, quantity }) => {
   const list = cleanSerials(serials, product.name);
   needCount(quantity, list, product.name);
@@ -82,4 +106,4 @@ const markGone = async (tx, rows, type, refNo) => {
   await tx.serialNumber.updateMany({ where: { id: { in: rows.map((r) => r.id) } }, data: { status: OUT_STATUS[type] || "damaged", adjustmentRef: refNo } });
 };
 
-module.exports = { cleanSerials, addSerials, takeSerials, markSold, backInStock, markGone, needCount };
+module.exports = { cleanSerials, addSerials, takeSerials, markSold, backInStock, markGone, needCount, checkUnnamed };

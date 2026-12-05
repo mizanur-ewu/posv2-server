@@ -180,9 +180,10 @@ exports.createProduct = async (req, res, next) => {
     const store = await prisma.store.findUnique({ where: { id: req.storeId }, select: { useVariants: true, useSerials: true } });
     if (variants.length && !store.useVariants) throw apiError.badRequest("Turn on product variants in Settings first");
     if (clean.trackSerial && !store.useSerials) throw apiError.badRequest("Turn on IMEI / serial numbers in Settings first");
+    // IMEI is optional: opening stock of an IMEI product is units without an IMEI
     const quantity = Number(req.body.initialStock) || 0;
-    if (clean.trackSerial && (quantity > 0 || variants.some((v) => Number(v.initialStock) > 0))) {
-      throw apiError.badRequest("IMEI / serial products get their stock through Add Stock, where each IMEI is entered");
+    if (clean.trackSerial && (!Number.isInteger(quantity) || variants.some((v) => !Number.isInteger(Number(v.initialStock) || 0)))) {
+      throw apiError.badRequest("IMEI / serial products are counted in whole units");
     }
     if (!variants.length && quantity > 0 && !(clean.sellingPrice > 0)) throw apiError.badRequest("Enter a selling price for the opening stock");
     const vList = variants.map((v) => ({ ...variantFields(v, clean), initialStock: Number(v.initialStock) || 0 }));
@@ -258,12 +259,16 @@ exports.updateProduct = async (req, res, next) => {
       throw apiError.badRequest("This product has stock, so its unit can't be changed. Sell or adjust the stock to 0 first, or make a new product.");
     }
 
-    // IMEI tracking can only start before there is stock, and stop when no IMEI unit is in stock
+    // IMEI tracking can start any time (IMEI is optional: stock already in the shop is units without one), but not
+    // while units are out with an SR / delivery man (IMEI products are sold from POS only); it stops when no IMEI unit is in stock
     if (clean.trackSerial !== existing.trackSerial) {
       const store = await prisma.store.findUnique({ where: { id: req.storeId }, select: { useSerials: true } });
       if (clean.trackSerial && !store.useSerials) throw apiError.badRequest("Turn on IMEI / serial numbers in Settings first");
-      if (clean.trackSerial && (await unitsInHand(req.storeId, family)) > 0) {
-        throw apiError.badRequest("This product already has stock without IMEI numbers. Turn IMEI tracking on before adding stock, or make a new product.");
+      if (clean.trackSerial) {
+        const agg = await prisma.stockSummary.aggregate({ where: { storeId: req.storeId, productId: { in: family } }, _sum: { stockQuantity: true, issuedQuantity: true } });
+        if (Number(agg._sum.issuedQuantity || 0) > 0) throw apiError.badRequest("Some of this product is out with an SR / delivery man. Settle that sales out first, then turn IMEI tracking on.");
+        const inStock = Number(agg._sum.stockQuantity || 0);
+        if (!Number.isInteger(Math.round(inStock * 1000) / 1000)) throw apiError.badRequest("This product's stock is not in whole units, so IMEI tracking can't be turned on");
       }
       if (!clean.trackSerial && (await prisma.serialNumber.count({ where: { storeId: req.storeId, productId: { in: family }, status: "in_stock" } }))) {
         throw apiError.badRequest("IMEI units of this product are still in stock, so tracking can't be turned off");

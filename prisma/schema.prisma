@@ -182,6 +182,7 @@ model PlatformSetting {
   smsLive        Boolean  @default(false)
   smsReminders   Boolean  @default(true) // remind shop owners before their trial / subscription ends
   smsFreeCredits Int      @default(50) // SMS credits a new shop starts with
+  smsRate        Decimal? @db.Decimal(10, 2) // price of 1 SMS in Tk, shown to shops when they buy SMS (empty = not shown)
   updatedAt      DateTime @updatedAt
 }
 
@@ -208,6 +209,29 @@ model SmsLog {
 }
 
 // "Forgot password": a 6-digit code sent by SMS, stored hashed, valid 10 minutes.
+// A shop asks for more SMS after paying the platform (bKash, Nagad …). A platform admin approves it
+// (the SMS are added to the shop's balance) or rejects it with a reason.
+model SmsRequest {
+  id           String    @id @default(cuid())
+  storeId      String
+  quantity     Int // SMS asked for
+  amount       Decimal?  @db.Decimal(14, 2) // what the shop says it paid
+  method       String // bKash, Nagad, Rocket, Bank, Cash
+  reference    String? // transaction id of the payment
+  note         String?
+  status       String    @default("pending") // pending | approved | rejected
+  approvedQty  Int? // SMS actually added (the admin can change the number)
+  decisionNote String? // reason for a rejection, or a note with the approval
+  decidedBy    String? // platform user who decided
+  decidedAt    DateTime?
+  createdById  String? // shop user who asked
+  createdAt    DateTime  @default(now())
+  store        Store     @relation(fields: [storeId], references: [id], onDelete: Cascade)
+
+  @@index([storeId, createdAt])
+  @@index([status, createdAt])
+}
+
 model PasswordReset {
   id        String    @id @default(cuid())
   userId    String
@@ -309,6 +333,7 @@ model Store {
   useSerials           Boolean               @default(false) // products can track IMEI / serial numbers and warranty
   useUnitConversion    Boolean               @default(false) // buy / sell in other standard units of the same kind (kg ↔ gram, dozen ↔ pcs)
   useSubCategories     Boolean               @default(false) // products can have a sub category under their category
+  useExpiry            Boolean               @default(true) // stock lots can have an expiry date (expiry report, expiring alerts, "Expired" adjustment)
   allowDue             Boolean               @default(true) // POS: a named customer may pay part now and owe the rest
   payMethodIds         String[]              @default([]) // payment methods the shop takes at POS; empty = DEFAULT_SHOP_METHODS
   smsBalance           Int                   @default(0) // SMS credits left (topped up by the platform)
@@ -318,6 +343,7 @@ model Store {
   company              Company               @relation(fields: [companyId], references: [id])
   plan                 Plan?                 @relation(fields: [planId], references: [id], onDelete: SetNull)
   subscriptionPayments SubscriptionPayment[]
+  smsRequests          SmsRequest[]
 
   roles               Role[]
   users               User[]
@@ -956,7 +982,8 @@ model SalesOrderDetails {
 // ---------------------------------------------------------------------
 // Sales invoice
 // totalAmount = subtotal − (line discounts + bill discount + voucher) + vatAmount
-// (POS: the paisa of the total are dropped to whole taka and counted in totalDiscount)
+// (POS: the paisa of the total are dropped to whole taka and counted in totalDiscount; roundOff keeps that
+// part apart, so discounts given = totalDiscount − roundOff)
 // totalDue    = totalAmount − returnedAmount − (totalPaid − refundedAmount)
 // ---------------------------------------------------------------------
 model SalesInvoice {
@@ -975,8 +1002,9 @@ model SalesInvoice {
   vatAmount      Decimal           @default(0) @db.Decimal(14, 2)
   totalDiscount  Decimal           @default(0) @db.Decimal(14, 2)
   voucherAmount  Decimal           @default(0) @db.Decimal(14, 2)
+  roundOff       Decimal           @default(0) @db.Decimal(14, 2) // POS: paisa dropped to whole taka (inside totalDiscount, but not a discount given)
   totalAmount    Decimal           @db.Decimal(14, 2)
-  totalPaid      Decimal           @default(0) @db.Decimal(14, 2)
+  totalPaid     Decimal           @default(0) @db.Decimal(14, 2)
   totalDue       Decimal           @default(0) @db.Decimal(14, 2)
   returnedAmount Decimal           @default(0) @db.Decimal(14, 2)
   refundedAmount Decimal           @default(0) @db.Decimal(14, 2)

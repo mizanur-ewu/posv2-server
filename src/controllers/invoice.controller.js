@@ -6,9 +6,9 @@ const { shopEvent } = require("../services/sms/sms");
 const { r2, r6, ctxOf, boolParam } = require("../utils/helperFunction");
 const { roleCan } = require("../utils/permissions");
 const { factorOf } = require("../utils/units");
-const { stockTransaction } = require("../utils/stock/stockWork");
+const { stockTransaction, lotAvailable } = require("../utils/stock/stockWork");
 const { storeTransaction } = require("../utils/storeTransaction");
-const { createInvoice, receivePayment, deleteInvoice } = require("../utils/stock/sales");
+const { createInvoice, updateInvoice, receivePayment, deleteInvoice } = require("../utils/stock/sales");
 const { loadLookups, invoiceViews } = require("../utils/viewHelper");
 
 const INVOICE_LIST = { details: true };
@@ -75,35 +75,91 @@ exports.getInvoiceByNo = async (req, res, next) => {
   }
 };
 
+/**
+ * Lines whose price was changed to less than the average cost of the SKU's stock (per product unit).
+ * Lines at the SKU's own price are left alone (a discount SKU can be meant to sell below cost).
+ */
+const belowCostLines = async (storeId, lines) => {
+  const ids = [...new Set(lines.map((l) => l.skuId).filter(Boolean))];
+  if (!ids.length) return [];
+  const [skus, lots] = await Promise.all([
+    prisma.stockSummary.findMany({
+      where: { storeId, id: { in: ids } },
+      select: { id: true, sellingPrice: true, product: { select: { name: true, variantName: true, unit: { select: { code: true } } } } },
+    }),
+    prisma.stockDetails.findMany({ where: { storeId, stockSummaryId: { in: ids }, status: "active" } }),
+  ]);
+  const out = [];
+  lines.forEach((l) => {
+    const sku = skus.find((s) => s.id === l.skuId);
+    if (!sku) return;
+    const own = lots.filter((x) => x.stockSummaryId === sku.id && lotAvailable(x) > 0);
+    const q = own.reduce((a, x) => a + lotAvailable(x), 0);
+    if (!(q > 0)) return;
+    const cost = own.reduce((a, x) => a + lotAvailable(x) * x.purchasePrice, 0) / q;
+    let price = null; // per product unit
+    if (l.saleUnitCode) {
+      const f = factorOf(l.saleUnitCode, sku.product?.unit?.code);
+      if (f && l.salePrice != null) price = Number(l.salePrice) / f;
+    } else if (l.unitPrice != null) price = Number(l.unitPrice);
+    if (price === null || Math.abs(r6(price) - r6(sku.sellingPrice)) < 0.000002) return;
+    if (price < cost - 0.005) {
+      const name = [sku.product?.name, sku.product?.variantName].filter(Boolean).join(" ");
+      out.push({ skuId: sku.id, name, price: r2(price), cost: r2(cost) });
+    }
+  });
+  return out;
+};
+
+/**
+ * Checks of a POS bill before it is saved: a changed price or a discount needs those rights on the POS page,
+ * and a price below cost must be confirmed. original (editing a sale): the sale as it was – its own prices and
+ * a discount up to what it had are not counted as changes.
+ */
+const posGuard = async (req, { lines, billDiscount, confirmBelowCost }, original = null) => {
+  if (!Array.isArray(lines) || !lines.length) throw apiError.badRequest("Invoice has no lines");
+  const canPrice = roleCan(req.role, req.subscription, "pos", "changePrice");
+  const canDiscount = roleCan(req.role, req.subscription, "pos", "discount");
+  const discount = Number(billDiscount || 0) + lines.reduce((a, l) => a + (Number(l.discount) || 0), 0);
+  if (!canDiscount && discount > 0 && !(original && discount <= original.totalDiscount + 0.001)) {
+    throw apiError.forbidden("You can't give a discount");
+  }
+  // prices the sale already had (editing): "sku|price" and "sku|unit|salePrice"
+  const keep = new Set((original?.details || []).map((d) => (d.saleUnitCode ? `${d.stockSummaryId}|${d.saleUnitCode}|${r6(d.salePrice)}` : `${d.stockSummaryId}|${r2(d.unitPrice)}`)));
+  const kept = (l) => keep.has(l.saleUnitCode ? `${l.skuId}|${l.saleUnitCode}|${r6(l.salePrice)}` : `${l.skuId}|${r2(l.unitPrice)}`);
+  if (!canPrice) {
+    const skus = await prisma.stockSummary.findMany({
+      where: { storeId: req.storeId, id: { in: lines.map((l) => l.skuId) } },
+      select: { id: true, sellingPrice: true, product: { select: { unit: { select: { code: true } } } } },
+    });
+    const changed = lines.some((l) => {
+      const sku = skus.find((s) => s.id === l.skuId);
+      if (!sku || kept(l)) return false;
+      if (l.saleUnitCode) {
+        // a price per gram / ton … must be the shelf price converted (0.072 per gram for 72/kg)
+        if (l.salePrice == null) return false;
+        const f = factorOf(l.saleUnitCode, sku.product?.unit?.code);
+        return f === null || Math.abs(r6(l.salePrice) - r6(sku.sellingPrice * f)) > 0.0000015;
+      }
+      return l.unitPrice != null && r2(l.unitPrice) !== r2(sku.sellingPrice);
+    });
+    if (changed) throw apiError.forbidden("You can't change the price");
+  }
+  // a price changed to below what the stock cost is only taken once the cashier confirmed it
+  if (confirmBelowCost !== true) {
+    const below = await belowCostLines(req.storeId, lines);
+    if (below.length) {
+      const b = below[0];
+      throw apiError.badRequest(`${b.name}: price ${b.price} is below the cost ${b.cost}. Confirm to sell below cost.`);
+    }
+  }
+};
+
 /** POS sale. Changing a price or giving a discount needs those rights on the POS page. */
 exports.createPosInvoice = async (req, res, next) => {
   try {
     const { soldToId, lines = [], billDiscount = 0, vatPercent = 0, payments = [] } = req.body;
-    if (!Array.isArray(lines) || !lines.length) throw apiError.badRequest("Invoice has no lines");
-
-    const canPrice = roleCan(req.role, req.subscription, "pos", "changePrice");
-    const canDiscount = roleCan(req.role, req.subscription, "pos", "discount");
-    if (!canDiscount && (Number(billDiscount) > 0 || lines.some((l) => Number(l.discount) > 0))) {
-      throw apiError.forbidden("You can't give a discount");
-    }
-    if (!canPrice) {
-      const skus = await prisma.stockSummary.findMany({
-        where: { storeId: req.storeId, id: { in: lines.map((l) => l.skuId) } },
-        select: { id: true, sellingPrice: true, product: { select: { unit: { select: { code: true } } } } },
-      });
-      const changed = lines.some((l) => {
-        const sku = skus.find((s) => s.id === l.skuId);
-        if (!sku) return false;
-        if (l.saleUnitCode) {
-          // a price per gram / ton … must be the shelf price converted (0.072 per gram for 72/kg)
-          if (l.salePrice == null) return false;
-          const f = factorOf(l.saleUnitCode, sku.product?.unit?.code);
-          return f === null || Math.abs(r6(l.salePrice) - r6(sku.sellingPrice * f)) > 0.0000015;
-        }
-        return l.unitPrice != null && r2(l.unitPrice) !== r2(sku.sellingPrice);
-      });
-      if (changed) throw apiError.forbidden("You can't change the price");
-    }
+    await posGuard(req, req.body);
 
     const store = await prisma.store.findUnique({ where: { id: req.storeId }, select: { allowDue: true } });
     const invoice = await stockTransaction(ctxOf(req), (work) =>
@@ -124,12 +180,48 @@ exports.createPosInvoice = async (req, res, next) => {
     if (invoice.soldToId) {
       const c = await prisma.customer.findUnique({ where: { id: invoice.soldToId }, select: { name: true, phone: true } });
       if (c?.phone) {
-        shopEvent(req.storeId, "sale", c.phone, { customer: c.name, invoice: invoice.invoiceNo, amount: invoice.totalAmount, paid: invoice.totalPaid, due: invoice.totalDue });
+        // products as sold: 500 gram × 0.072 when sold in another unit, else the product's own unit and price
+        const items = (data?.grouped || []).map((g) =>
+          g.saleUnitCode
+            ? { name: g.productName, qty: g.saleQty, unit: g.saleUnitName, price: g.salePrice, total: g.total }
+            : { name: g.productName, qty: g.quantity, unit: g.unit, price: g.unitPrice, total: g.total },
+        );
+        shopEvent(req.storeId, "sale", c.phone, { customer: c.name, invoice: invoice.invoiceNo, amount: invoice.totalAmount, paid: invoice.totalPaid, due: invoice.totalDue, items });
       }
     }
     return res.status(201).json({ status: "success", message: `Invoice ${invoice.invoiceNo} saved`, data });
   } catch (error) {
     logger.error(`POS invoice error: ${error.message}`);
+    next(error);
+  }
+};
+
+/**
+ * Edit a POS sale (Sales History → Edit, which opens it on the POS page). Same body as a new POS sale.
+ * The sale keeps its number and date; its old goods go back to stock and the new lines are sold in their place.
+ */
+exports.updatePosInvoice = async (req, res, next) => {
+  try {
+    const original = await prisma.salesInvoice.findFirst({ where: { id: req.params.id, storeId: req.storeId }, include: { details: true } });
+    if (!original) throw apiError.notFound("Invoice not found");
+    await posGuard(req, req.body, original);
+    const { soldToId, lines = [], billDiscount = 0, vatPercent = 0, payments = [] } = req.body;
+    const store = await prisma.store.findUnique({ where: { id: req.storeId }, select: { allowDue: true } });
+    const invoice = await stockTransaction(ctxOf(req), (work) =>
+      updateInvoice(work, req.params.id, {
+        allowDue: store?.allowDue !== false,
+        soldToId: soldToId || null,
+        lines,
+        billDiscount: Number(billDiscount) || 0,
+        vatPercent: Number(vatPercent) || 0,
+        payments: Array.isArray(payments) ? payments : [],
+      }),
+    );
+    const data = await invoiceDetailView(prisma, req.storeId, invoice.id);
+    logger.info(`POS invoice ${invoice.invoiceNo} edited by ${req.user.id}`);
+    return res.status(200).json({ status: "success", message: `Invoice ${invoice.invoiceNo} updated`, data });
+  } catch (error) {
+    logger.error(`POS invoice edit error: ${error.message}`);
     next(error);
   }
 };

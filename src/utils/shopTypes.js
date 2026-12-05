@@ -12,18 +12,18 @@ const SHOP_TYPES = {
   clothing: { useVariants: true },
   footwear: { useVariants: true },
   bags: {},
-  kids: { useVariants: true },
+  kids: { useVariants: true, useExpiry: true },
   sports: { useVariants: true },
-  cosmetics: {},
+  cosmetics: { useExpiry: true },
   stationery: {},
   bookshop: {},
   toys: {},
   auto: {},
-  pet: {},
-  agro: {},
-  pharmacy: {},
+  pet: { useExpiry: true },
+  agro: { useExpiry: true },
+  pharmacy: { useExpiry: true },
   furniture: {},
-  grocery: { useUnitConversion: true },
+  grocery: { useUnitConversion: true, useExpiry: true },
   building: { useUnitConversion: true },
   other: {},
 };
@@ -36,6 +36,7 @@ const typeOptions = (k) => ({
   useSerials: !!SHOP_TYPES[k]?.useSerials,
   useUnitConversion: !!SHOP_TYPES[k]?.useUnitConversion,
   useSubCategories: !!SHOP_TYPES[k]?.useSubCategories, // off for every kind: the owner turns it on when needed
+  useExpiry: !!SHOP_TYPES[k]?.useExpiry, // kinds that sell dated goods (food, medicine, cosmetics …)
 });
 
 /** Trimmed text or null, cut to `max` characters. */

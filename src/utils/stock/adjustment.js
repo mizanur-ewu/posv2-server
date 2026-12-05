@@ -2,7 +2,7 @@ const dayjs = require("dayjs");
 const { r2, r3, toDate, today } = require("../helperFunction");
 const { ADJUSTMENT_TYPES } = require("./constants");
 const { fail, lotAvailable, allocate, nextNo, sweepDiscounts } = require("./stockWork");
-const { addSerials, takeSerials, markGone, backInStock } = require("./serials");
+const { addSerials, takeSerials, markGone, backInStock, checkUnnamed } = require("./serials");
 
 /* ------------------------------------------------------------------ */
 /* Stock return & adjustment                                           */
@@ -57,8 +57,9 @@ const createAdjustment = async (work, { type, skuId, lotId, quantity, reason, su
   await work.loadProducts();
   const product = work.product(sku.productId);
   const named = product?.trackSerial ? { ...product, name: work.pName(product.id) } : null;
-  // IMEI / serial products: the units going out (or found) are named
+  // IMEI / serial products: the units going out (or found) may be named (IMEI is optional)
   const outRows = named && meta.direction === "out" ? await takeSerials(work.tx, work.ctx, { product: named, serials, quantity: q }) : null;
+  if (outRows) await checkUnnamed(work, product.id, q - outRows.length);
   const lots = work.skuLots(skuId).filter((l) => !lotId || l.id === lotId);
   if (!lots.length) fail("Lot not found");
 
@@ -104,6 +105,17 @@ const adjustStockEntry = async (work, { stockId, type, items = [], reason, date 
   });
   const refNo = await nextNo(work.tx, work.ctx, "AD");
   const when = date ? dayjs(date).format("YYYY-MM-DD") : today();
+  // IMEI products going out: units without a named IMEI must be units that have none (checked before the lots change)
+  if (meta.direction === "out") {
+    const unnamed = new Map();
+    for (const i of valid) {
+      const lot = lots.find((l) => l.id === i.lotId);
+      if (!work.product(lot.productId)?.trackSerial) continue;
+      const n = r3(i.quantity) - (Array.isArray(i.serials) ? i.serials.filter((s) => String(s || "").trim()).length : 0);
+      unnamed.set(lot.productId, (unnamed.get(lot.productId) || 0) + n);
+    }
+    for (const [productId, n] of unnamed) await checkUnnamed(work, productId, n);
+  }
   const records = [];
   for (const i of valid) {
     const lot = lots.find((l) => l.id === i.lotId);
