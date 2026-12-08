@@ -28,12 +28,33 @@ const bdNumber = (phone) => {
   return /^01[3-9]\d{8}$/.test(d) ? `88${d}` : null;
 };
 
-/** Plain English text fits 160 characters per SMS (153 when split); Bangla / unicode fits 70 (67). */
+/**
+ * SMS count, as phones and the gateway count it (same rule as the client's src/utils/smsCount.js):
+ * English (GSM 7-bit) 160 in one SMS, 153 per SMS when longer, ^ { } [ ] ~ | \ take 2 places; any character
+ * outside plain English (Bangla, ৳, ’, emoji …) makes it Unicode: 70, or 67 per SMS, an emoji takes 2.
+ * A character's places are never split between two SMS.
+ */
+const GSM_EXT = "^{}[]~|\\";
+const isGsm = (ch) => ch === "\n" || ch === "\r" || (ch >= " " && ch <= "~" && ch !== "`");
 const smsParts = (message) => {
-  const text = String(message || "");
-  const unicode = /[^\x00-\x7F]/.test(text);
+  const chars = [...String(message || "")];
+  const unicode = chars.some((c) => !isGsm(c));
+  const size = (c) => (unicode ? c.length : GSM_EXT.includes(c) ? 2 : 1);
+  const length = chars.reduce((a, c) => a + size(c), 0);
   const [one, many] = unicode ? [70, 67] : [160, 153];
-  return { unicode, length: text.length, parts: text.length <= one ? 1 : Math.ceil(text.length / many) };
+  let parts = 1;
+  if (length > one) {
+    let used = 0;
+    for (const c of chars) {
+      const n = size(c);
+      if (used + n > many) {
+        parts += 1;
+        used = 0;
+      }
+      used += n;
+    }
+  }
+  return { unicode, length, parts };
 };
 
 /* ---------------- templates ---------------- */

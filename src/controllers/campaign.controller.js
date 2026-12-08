@@ -1,4 +1,5 @@
 const dayjs = require("dayjs");
+require("dayjs/locale/bn"); // registers Bangla months for {expiry}; the global locale stays English
 const { logger } = require("../utils/logger");
 const { prisma } = require("../config/db");
 const apiError = require("../utils/apiError");
@@ -149,13 +150,17 @@ const findAudience = async (storeId, f = {}) => {
   return { customers: out, noPhone, sameNumber: rows.length - out.length };
 };
 
-/** Values for {placeholders} of one customer. product: what an items coupon is for ("Glory Face Wash"). */
-const varsFor = (shop, coupon, customer, product = "") => ({
+/**
+ * Values for {placeholders} of one customer. product: what an items coupon is for ("Glory Face Wash").
+ * language: the SMS language picked on the page; {expiry} is said in it ("05 Jan" / "05 জানু"), so an English SMS
+ * stays English (160 per SMS). Same as the page's preview.
+ */
+const varsFor = (shop, coupon, customer, product = "", language = "en") => ({
   name: customer.name,
   shop,
   code: coupon?.code,
   discount: coupon ? couponLabel(coupon) : undefined,
-  expiry: coupon ? dayjs(coupon.endDate).format("DD MMM") : undefined,
+  expiry: coupon ? dayjs(coupon.endDate).locale(language === "bn" ? "bn" : "en").format("DD MMM") : undefined,
   product: product || undefined,
 });
 
@@ -218,6 +223,7 @@ exports.sendCampaign = async (req, res, next) => {
   try {
     const name = String(req.body.name || "").trim().slice(0, 80);
     const message = String(req.body.message || "").trim();
+    const language = req.body.language === "bn" ? "bn" : "en";
     const ids = [...new Set(list(req.body.customerIds))];
     if (!name) throw apiError.badRequest("Give the campaign a name");
     if (!message) throw apiError.badRequest("Write the message");
@@ -244,7 +250,7 @@ exports.sendCampaign = async (req, res, next) => {
       const number = smsService.bdNumber(c.phone);
       if (!number || seen.has(number)) return;
       seen.add(number);
-      const text = smsService.fill(message, varsFor(info.shop, coupon, c, product));
+      const text = smsService.fill(message, varsFor(info.shop, coupon, c, product, language));
       rows.push({ customerId: c.id, to: number, message: text, parts: smsService.smsParts(text).parts });
     });
     if (!rows.length) throw apiError.badRequest("None of these customers has a valid mobile number");
