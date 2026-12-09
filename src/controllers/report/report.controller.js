@@ -107,12 +107,13 @@ exports.getEmployeeReport = async (req, res, next) => {
     const where = { storeId: req.storeId };
     const [employees, issues, invoices, orders, shortages] = await Promise.all([
       prisma.employee.findMany({ where, orderBy: { createdAt: "asc" } }),
-      prisma.productIssue.findMany({ where: { ...where, date: { gte: r.dateFrom, lte: r.dateTo } }, select: { employeeId: true, cashShortExcess: true } }),
+      // cancelled sales outs and orders never happened: they are not counted for the employee
+      prisma.productIssue.findMany({ where: { ...where, status: { not: "cancelled" }, date: { gte: r.dateFrom, lte: r.dateTo } }, select: { employeeId: true, cashShortExcess: true } }),
       prisma.salesInvoice.findMany({
         where: { ...where, soldDate: { gte: r.gte, lte: r.lte }, OR: [{ srId: { not: null } }, { deliveryManId: { not: null } }] },
         select: { srId: true, deliveryManId: true, totalAmount: true, returnedAmount: true, totalPaid: true, refundedAmount: true },
       }),
-      prisma.salesOrder.findMany({ where: { ...where, orderDate: { gte: r.gte, lte: r.lte } }, select: { srId: true, totalAmount: true } }),
+      prisma.salesOrder.findMany({ where: { ...where, status: { not: "cancelled" }, orderDate: { gte: r.gte, lte: r.lte } }, select: { srId: true, totalAmount: true } }),
       prisma.stockAdjustment.findMany({ where: { ...where, employeeId: { not: null }, date: { gte: r.dateFrom, lte: r.dateTo } }, select: { employeeId: true, amount: true } }),
     ]);
     const data = employees.map((e) => {

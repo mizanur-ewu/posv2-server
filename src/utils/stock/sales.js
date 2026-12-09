@@ -212,7 +212,8 @@ const createInvoice = async (work, payload) => {
   const billNow = r2(inv.totalAmount - paidLater);
   if (nonCash > billNow + 0.001) fail("Only cash can be more than the bill. Lower the bKash / card amount.");
   if (paidTotal + 0.001 < billNow) {
-    if (channel === "pos" && !soldToId) fail("Walk-in customer must pay the full amount");
+    // a due needs someone who owes it: without a customer it would be counted nowhere
+    if (!soldToId) fail(channel === "pos" ? "Walk-in customer must pay the full amount" : "A sale with no retailer must be paid in full. Put the due on a retailer memo.");
     if (!allowDue) fail("This shop doesn't sell on due. Take the full amount.");
   }
 

@@ -627,6 +627,8 @@ model Stock {
 
   @@unique([storeId, code])
   @@unique([storeId, supplierRefNo])
+  @@index([storeId, date])
+  @@index([supplierId])
 }
 
 // One lot. available = quantity − soldQuantity − adjustQuantity − issuedQuantity
@@ -668,6 +670,7 @@ model StockDetails {
   @@index([rootStockId])
   @@index([sourceStockDetailsId])
   @@index([storeId, productId])
+  @@index([stockId])
 }
 
 // SKU = product + selling price. Cached totals, updated in the same transaction as its lots.
@@ -767,6 +770,7 @@ model SupplierPayment {
 
   @@index([storeId, supplierId])
   @@index([stockId])
+  @@index([storeId, date])
 }
 
 // ---------------------------------------------------------------------
@@ -896,6 +900,8 @@ model ProductIssue {
 
   @@unique([storeId, issueNo])
   @@index([storeId, status])
+  @@index([storeId, date])
+  @@index([employeeId])
 }
 
 // One row per lot issued
@@ -962,6 +968,7 @@ model SalesOrder {
   @@unique([storeId, orderNo])
   @@unique([storeId, clientRefId])
   @@index([storeId, status])
+  @@index([issueId])
 }
 
 model SalesOrderDetails {
@@ -1084,6 +1091,8 @@ model CustomerPayment {
   store           Store        @relation(fields: [storeId, companyId], references: [id, companyId], onDelete: Cascade)
 
   @@index([salesInvoiceId])
+  @@index([storeId, date])
+  @@index([issueId])
 }
 
 // ---------------------------------------------------------------------
@@ -1109,6 +1118,8 @@ model SalesReturn {
   details         SalesReturnDetails[]
 
   @@unique([storeId, returnNo])
+  @@index([storeId, returnDate])
+  @@index([invoiceId])
 }
 
 model SalesReturnDetails {
