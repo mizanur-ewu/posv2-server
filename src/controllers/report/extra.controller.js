@@ -5,7 +5,7 @@ const apiError = require("../../utils/apiError");
 const { r2, r3, ymd, today, toDate, indexBy } = require("../../utils/helperFunction");
 const { lotAvailable } = require("../../utils/stock/stockWork");
 const { stockTotalsFrom, splitOutQty, stockChecks, stockDeleteBlockReason } = require("../../utils/stock/stockEntry");
-const { loadLookups } = require("../../utils/viewHelper");
+const { loadLookups, lineRevenues } = require("../../utils/viewHelper");
 const { supplierBalances } = require("../../utils/stock/supplierBalance");
 
 /**
@@ -498,7 +498,8 @@ exports.getSalesBy = async (req, res, next) => {
     invoices.forEach((inv) => {
       const lineSum = inv.details.reduce((a, d) => a + d.total, 0);
       const billDisc = inv.totalDiscount - inv.details.reduce((a, d) => a + d.discountAmount, 0);
-      inv.details.forEach((d) => {
+      const revs = lineRevenues(inv); // net per line, adding up to the invoice exactly (same as the Profit report)
+      inv.details.forEach((d, idx) => {
         const k = keyOf(inv, d);
         const g = (m[k] ||= { key: k, soldQty: 0, returnedQty: 0, gross: 0, discount: 0, roundOff: 0, net: 0, cost: 0, invoiceIds: new Set(), productIds: new Set() });
         const netQty = d.salesQuantity - d.returnedQuantity;
@@ -511,7 +512,7 @@ exports.getSalesBy = async (req, res, next) => {
         g.gross += (d.total + d.discountAmount) * ratio; // the line's own gross (exact also for lines sold in another unit)
         g.discount += (d.discountAmount + billShare - roundShare) * ratio;
         g.roundOff += roundShare * ratio;
-        g.net += (d.total - billShare) * ratio;
+        g.net += revs[idx];
         g.cost += netQty * d.purchasePrice;
         g.invoiceIds.add(inv.id);
         g.productIds.add(d.productId);
@@ -530,7 +531,7 @@ exports.getSalesBy = async (req, res, next) => {
           returnedQty: r3(g.returnedQty),
           qty: r3(g.soldQty - g.returnedQty),
           gross: r2(g.gross),
-          discount: r2(g.discount),
+          discount: r2(g.gross - g.roundOff - g.net), // = line + bill discounts (the paisa of rounding land here)
           roundOff: r2(g.roundOff),
           net,
           cost,

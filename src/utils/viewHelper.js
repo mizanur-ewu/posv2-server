@@ -407,7 +407,31 @@ const settlementEntries = async (client, L, issue) => {
   };
 };
 
+/**
+ * Revenue (without VAT, after returns) of each line of an invoice, in its details' order. The bill discount,
+ * coupon and paisa dropped are spread over the lines by their totals; the paisa left over by rounding go to the
+ * biggest line, so the lines add up to exactly the invoice's own figure (totalAmount − returnedAmount, without
+ * VAT) – the one the Sales report and the dashboard use. Profit report and best sellers both use this.
+ */
+const lineRevenues = (inv) => {
+  const details = inv.details || [];
+  const billDisc = inv.totalDiscount - details.reduce((a, d) => a + d.discountAmount, 0);
+  const lineSum = details.reduce((a, d) => a + d.total, 0) || 1;
+  // whole paisa per line, so totals made from them (per product, category …) add up exactly
+  const revs = details.map((d) => (d.salesQuantity ? r2((d.total - (billDisc * d.total) / lineSum) * ((d.salesQuantity - d.returnedQuantity) / d.salesQuantity)) : 0));
+  const exVat = inv.totalAmount > 0 ? (inv.totalAmount - inv.vatAmount) / inv.totalAmount : 1;
+  const target = r2((inv.totalAmount - inv.returnedAmount) * exVat);
+  const diff = r2(target - r2(revs.reduce((a, x) => a + x, 0)));
+  if (diff && Math.abs(diff) < 1) {
+    let big = -1;
+    revs.forEach((x, i) => { if (details[i].salesQuantity - details[i].returnedQuantity > 0 && (big < 0 || x > revs[big])) big = i; });
+    if (big >= 0) revs[big] = r2(revs[big] + diff);
+  }
+  return revs;
+};
+
 module.exports = {
+  lineRevenues,
   discountLabel,
   safeUser,
   loadLookups,

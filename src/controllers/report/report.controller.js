@@ -4,7 +4,7 @@ const { prisma } = require("../../config/db");
 const apiError = require("../../utils/apiError");
 const { r2, r3, ctxOf, toDate } = require("../../utils/helperFunction");
 const { ensureDiscountsSwept, lotAvailable } = require("../../utils/stock/stockWork");
-const { loadLookups, skuViews, invoiceViews, issueViews, ISSUE_INCLUDE } = require("../../utils/viewHelper");
+const { loadLookups, skuViews, invoiceViews, issueViews, ISSUE_INCLUDE, lineRevenues } = require("../../utils/viewHelper");
 
 /** ?from=YYYY-MM-DD&to=YYYY-MM-DD → { from, to } as Date bounds (defaults: last 30 days). */
 const rangeOf = (req) => {
@@ -78,17 +78,15 @@ exports.getProfitReport = async (req, res, next) => {
     ]);
     const m = {};
     invoices.forEach((i) => {
-      const billDisc = i.totalDiscount - i.details.reduce((a, d) => a + d.discountAmount, 0);
-      const lineSum = i.details.reduce((a, d) => a + d.total, 0) || 1;
-      i.details.forEach((d) => {
+      // each line's revenue: bill discount spread over the lines, after returns, adding up to the invoice exactly
+      const revs = lineRevenues(i);
+      i.details.forEach((d, idx) => {
         const k = d.stockSummaryId;
         const sku = L.skus.get(k);
         m[k] ||= { skuId: k, sku: sku?.sku, ...L.pInfo(d.productId), skuDiscount: L.skuDiscount(sku), sellingPrice: sku?.sellingPrice, qty: 0, revenue: 0, cost: 0 };
         const net = d.salesQuantity - d.returnedQuantity;
-        const ratio = net / d.salesQuantity;
-        const rev = (d.total - (billDisc * d.total) / lineSum) * ratio;
         m[k].qty = r3(m[k].qty + net);
-        m[k].revenue = r2(m[k].revenue + rev);
+        m[k].revenue = r2(m[k].revenue + revs[idx]);
         m[k].cost = r2(m[k].cost + net * d.purchasePrice); // exact lot cost (FIFO)
       });
     });

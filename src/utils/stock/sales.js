@@ -82,7 +82,8 @@ const createInvoice = async (work, payload) => {
     let su = null; // the sale unit: what the customer saw (500 gram × 72/kg); the stock moves in the product's unit
     if (raw.saleUnitCode) {
       const label = work.pName(sku.productId);
-      const u = conv.of(work.product(sku.productId), raw.saleUnitCode, label);
+      // an edited sale keeps the units it was sold in, even if the shop turned unit conversion off since
+      const u = conv.of(work.product(sku.productId), raw.saleUnitCode, label, !!replace?.keptUnits?.has(`${sku.id}|${raw.saleUnitCode}`));
       const saleQty = r3(raw.saleQty);
       if (!(saleQty > 0)) fail(`${label}: quantity must be greater than 0`);
       const salePrice = r6(raw.salePrice ?? sku.sellingPrice * u.factor);
@@ -187,6 +188,9 @@ const createInvoice = async (work, payload) => {
     refundedAmount: 0,
   };
   inv.totalDiscount = r2(lineDiscounts + Number(billDiscount || 0) + Number(voucherAmount || 0));
+  // discounts can take the bill down to 0, never below: more would be saved as a discount that was never given
+  if (!(Number(billDiscount || 0) >= 0)) fail("Discount can't be negative");
+  if (inv.totalDiscount > inv.subtotal + 0.005) fail("Discount can't be more than the bill");
   const taxable = Math.max(0, inv.subtotal - inv.totalDiscount);
   inv.vatAmount = r2((taxable * inv.vatPercent) / 100);
   inv.totalAmount = r2(taxable + inv.vatAmount);
@@ -364,7 +368,7 @@ const updateInvoice = async (work, invoiceId, payload) => {
     wholeTaka: true,
     soldDate: inv.soldDate,
     remark: inv.remark,
-    replace: { id: inv.id, invoiceNo: inv.invoiceNo, paidLater },
+    replace: { id: inv.id, invoiceNo: inv.invoiceNo, paidLater, keptUnits: new Set(inv.details.filter((d) => d.saleUnitCode).map((d) => `${d.stockSummaryId}|${d.saleUnitCode}`)) },
   });
 };
 

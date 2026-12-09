@@ -99,6 +99,8 @@ const addCoreUnits = async (tx, tenant) => {
 /**
  * For sales and stock entries that name another unit: loads the shop option and the shop's unit codes once.
  * `conv.of(product, code, label)` → { code, name, factor } (1 `code` = factor product units), or throws `fail`.
+ * `kept` (optional): the line already had this unit (an edited sale): it stays usable after the shop turned
+ * the option off, so old sales sold in gram / dozen can still be edited.
  */
 const loadConverter = async (tx, storeId, fail) => {
   const [store, units] = await Promise.all([
@@ -109,8 +111,8 @@ const loadConverter = async (tx, storeId, fail) => {
   return {
     on: !!store?.useUnitConversion,
     baseCode: (product) => codeOf.get(product?.unitId) || null,
-    of(product, code, label) {
-      if (!store?.useUnitConversion) fail("Unit conversion is off for this shop. Turn it on in Settings.");
+    of(product, code, label, kept = false) {
+      if (!store?.useUnitConversion && !kept) fail("Unit conversion is off for this shop. Turn it on in Settings.");
       const std = BY_CODE.get(code);
       if (!std) fail(`${label}: unknown unit`);
       if (product?.trackSerial) fail(`${label}: IMEI / serial products are counted one by one`);

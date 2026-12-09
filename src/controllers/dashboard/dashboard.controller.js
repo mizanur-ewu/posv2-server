@@ -5,7 +5,7 @@ const apiError = require("../../utils/apiError");
 const { r2, r3, ctxOf, toDate } = require("../../utils/helperFunction");
 const { roleCan } = require("../../utils/permissions");
 const { ensureDiscountsSwept, lotAvailable } = require("../../utils/stock/stockWork");
-const { loadLookups, skuViews, invoiceViews, issueViews, ISSUE_INCLUDE } = require("../../utils/viewHelper");
+const { loadLookups, skuViews, invoiceViews, issueViews, ISSUE_INCLUDE, lineRevenues } = require("../../utils/viewHelper");
 const { supplierDueRows, stockEntryTotals } = require("../supplier.controller");
 const { staffParties, staffLedgers, staffBalance } = require("../due.controller");
 
@@ -111,14 +111,13 @@ exports.getDashboard = async (req, res, next) => {
     const prod = {};
     invoices.forEach((i) => {
       // the bill discount (and paisa dropped) is spread over the lines, as on the Profit report, so both show the same profit
-      const billDisc = i.totalDiscount - i.details.reduce((a, d) => a + d.discountAmount, 0);
-      const lineSum = i.details.reduce((a, d) => a + d.total, 0) || 1;
-      i.details.forEach((d) => {
+      const revs = lineRevenues(i);
+      i.details.forEach((d, idx) => {
         const k = d.stockSummaryId;
         const net = d.salesQuantity - d.returnedQuantity;
         prod[k] ||= { skuId: k, sku: L.skuCode(k), ...L.pInfo(d.productId), qty: 0, amount: 0, cost: 0 };
         prod[k].qty += net;
-        prod[k].amount += d.salesQuantity ? (d.total - (billDisc * d.total) / lineSum) * (net / d.salesQuantity) : 0;
+        prod[k].amount += revs[idx];
         prod[k].cost += net * d.purchasePrice;
       });
     });
