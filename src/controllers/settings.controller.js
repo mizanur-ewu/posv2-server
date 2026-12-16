@@ -14,6 +14,9 @@ const { addCoreUnits } = require("../utils/units");
 const { safeUser } = require("../utils/viewHelper");
 const { imageFromBody, withUpload, removeStoreUploads } = require("../utils/uploads");
 
+/** Paper sizes a sales receipt can print on (Store.receiptSize). */
+const RECEIPT_SIZES = ["58mm", "80mm", "a5", "a4"];
+
 const checkPassword = (pw) => {
   if (String(pw || "").length < 6) throw apiError.badRequest("Password must be at least 6 characters");
 };
@@ -53,7 +56,7 @@ exports.getMeta = async (req, res, next) => {
     return res.status(200).json({
       status: "success",
       data: {
-        store: { id: store.id, code: store.code, name: store.name, logo: store.logo, address: store.address, phone: store.phone, binNo: store.binNo, useVariants: store.useVariants, useSerials: store.useSerials, useUnitConversion: store.useUnitConversion, useSubCategories: store.useSubCategories, useExpiry: store.useExpiry, allowDue: store.allowDue, payMethodIds: shopMethodIds(store), shopType: store.shopType, district: store.district, thana: store.thana, setupPending: store.setupPending, smsBalance: store.smsBalance, companyId: store.companyId, companyName: store.company?.name, createdAt: store.createdAt },
+        store: { id: store.id, code: store.code, name: store.name, logo: store.logo, address: store.address, phone: store.phone, binNo: store.binNo, receiptSize: store.receiptSize, useVariants: store.useVariants, useSerials: store.useSerials, useUnitConversion: store.useUnitConversion, useSubCategories: store.useSubCategories, useExpiry: store.useExpiry, allowDue: store.allowDue, payMethodIds: shopMethodIds(store), shopType: store.shopType, district: store.district, thana: store.thana, setupPending: store.setupPending, smsBalance: store.smsBalance, companyId: store.companyId, companyName: store.company?.name, createdAt: store.createdAt },
         subscription: store.subscription,
         billing: {
           ...req.billing,
@@ -108,6 +111,11 @@ exports.updateStore = async (req, res, next) => {
     ["district", "thana"].forEach((k) => {
       if (b[k] !== undefined) data[k] = cleanText(b[k]);
     });
+    // paper the sales receipt prints on by default (the print window can pick another for one print)
+    if (b.receiptSize !== undefined) {
+      if (!RECEIPT_SIZES.includes(b.receiptSize)) throw apiError.badRequest("Select a receipt size");
+      data.receiptSize = b.receiptSize;
+    }
     // optional features: product variants, IMEI / serial numbers
     if (b.useVariants !== undefined) data.useVariants = !!b.useVariants;
     if (b.useSerials !== undefined) data.useSerials = !!b.useSerials;
@@ -134,7 +142,7 @@ exports.updateStore = async (req, res, next) => {
     return res.status(200).json({
       status: "success",
       message: "Shop details saved",
-      data: { name: store.name, logo: store.logo, address: store.address, phone: store.phone, binNo: store.binNo, useVariants: store.useVariants, useSerials: store.useSerials, useUnitConversion: store.useUnitConversion, useSubCategories: store.useSubCategories, useExpiry: store.useExpiry, allowDue: store.allowDue, payMethodIds: shopMethodIds(store), shopType: store.shopType, district: store.district, thana: store.thana },
+      data: { name: store.name, logo: store.logo, address: store.address, phone: store.phone, binNo: store.binNo, receiptSize: store.receiptSize, useVariants: store.useVariants, useSerials: store.useSerials, useUnitConversion: store.useUnitConversion, useSubCategories: store.useSubCategories, useExpiry: store.useExpiry, allowDue: store.allowDue, payMethodIds: shopMethodIds(store), shopType: store.shopType, district: store.district, thana: store.thana },
     });
   } catch (error) {
     logger.error(`Store update error: ${error.message}`);

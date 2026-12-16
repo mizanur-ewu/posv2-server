@@ -141,7 +141,7 @@ const shared = (p) => Object.fromEntries(SHARED.map((k) => [k, p[k]]));
 /** One variant line from the body: { id?, variantName, barcode, purchasePrice, sellingPrice, status, initialStock } */
 const variantFields = (v, parent) => {
   const variantName = String(v.variantName || "").trim();
-  if (!variantName) throw apiError.badRequest("Every variant needs a name, e.g. Red / XL");
+  if (!variantName) throw apiError.badRequest("Every variant needs a name, e.g. XL / Red");
   return {
     variantName,
     barcode: v.barcode ? String(v.barcode).trim() : null,

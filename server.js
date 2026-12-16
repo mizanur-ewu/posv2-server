@@ -37,6 +37,7 @@ const cashRoutes = require("./src/routes/cash.routes");
 const warrantyRoutes = require("./src/routes/warranty.routes");
 const couponRoutes = require("./src/routes/coupon.routes");
 const campaignRoutes = require("./src/routes/campaign.routes");
+const printRoutes = require("./src/routes/print.routes");
 
 const app = express();
 
@@ -159,6 +160,7 @@ app.use("/api/v1/cash", cashRoutes);
 app.use("/api/v1/warranty", warrantyRoutes);
 app.use("/api/v1/coupons", couponRoutes);
 app.use("/api/v1/campaigns", campaignRoutes);
+app.use("/api/v1/print", printRoutes); // QZ Tray signing for direct printing
 
 // Health check endpoint
 app.get("/healthcheck", (req, res) => {

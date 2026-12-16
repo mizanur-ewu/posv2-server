@@ -7,3 +7,6 @@ dist
 .env
 # Editor directories and files
 .vscode/*
+
+# Certificate files of direct printing (QZ Tray)
+certs

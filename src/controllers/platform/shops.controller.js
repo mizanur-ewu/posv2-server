@@ -69,6 +69,7 @@ const shopRow = (store, settings, stats, sales) => ({
   useUnitConversion: store.useUnitConversion,
   useSubCategories: store.useSubCategories,
   useExpiry: store.useExpiry,
+  receiptSize: store.receiptSize,
   createdAt: store.createdAt,
   owner: stats?.owner || null,
   users: stats?.users || 0,
