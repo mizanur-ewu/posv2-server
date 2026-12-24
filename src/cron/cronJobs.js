@@ -2,6 +2,7 @@ const { CronJob } = require("cron");
 const { logger } = require("../utils/logger");
 const { endExpiredDiscounts } = require("./discountSweep");
 const { startSmsWorker, sendDailySummaries, sendSubscriptionReminders } = require("../services/sms/sms");
+const { sendInstallmentReminders } = require("../services/installment/sms");
 
 const TZ = process.env.TZ || "Asia/Dhaka";
 const job = (when, name, fn) =>
@@ -31,6 +32,8 @@ if (String(process.env.SMS_SEND || "").toLowerCase() === "off") {
   job("0 0 10 * * *", "Subscription reminders", sendSubscriptionReminders);
   // 21:30: today's numbers to shop owners who turned the daily summary on
   job("0 30 21 * * *", "Daily SMS summary", sendDailySummaries);
+  // every hour at :05: installment reminders for shops whose send hour has come (each one goes once)
+  job("0 5 * * * *", "Installment reminders", () => sendInstallmentReminders());
   // queued SMS go out every few seconds
   startSmsWorker();
 }

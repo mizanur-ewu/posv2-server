@@ -4,6 +4,7 @@ const { ctxOf, indexBy } = require("../utils/helperFunction");
 const { stockTransaction } = require("../utils/stock/stockWork");
 const { createReturn } = require("../utils/stock/sales");
 const { loadLookups } = require("../utils/viewHelper");
+const { planForReturn, afterReturn } = require("../services/installment/installment");
 
 /** Customer returns, newest first. */
 exports.getAllReturns = async (req, res, next) => {
@@ -42,7 +43,13 @@ exports.getAllReturns = async (req, res, next) => {
 /** Return items of an invoice: stock goes back to the same lot, due first, then refund. */
 exports.createReturn = async (req, res, next) => {
   try {
-    const ret = await stockTransaction(ctxOf(req), (work) => createReturn(work, req.body));
+    const ret = await stockTransaction(ctxOf(req), async (work) => {
+      // installment sale: the open installments are lowered by what the return took off the due
+      const plan = await planForReturn(work.tx, req.storeId, req.body?.invoiceId);
+      const r = await createReturn(work, req.body);
+      if (plan) await afterReturn(work.tx, ctxOf(req), plan);
+      return r;
+    });
     logger.info(`Return ${ret.returnNo} created by ${req.user.id}`);
     return res.status(201).json({ status: "success", message: `Return ${ret.returnNo} saved`, data: ret });
   } catch (error) {

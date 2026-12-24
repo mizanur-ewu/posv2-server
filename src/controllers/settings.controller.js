@@ -56,7 +56,7 @@ exports.getMeta = async (req, res, next) => {
     return res.status(200).json({
       status: "success",
       data: {
-        store: { id: store.id, code: store.code, name: store.name, logo: store.logo, address: store.address, phone: store.phone, binNo: store.binNo, receiptSize: store.receiptSize, useVariants: store.useVariants, useSerials: store.useSerials, useUnitConversion: store.useUnitConversion, useSubCategories: store.useSubCategories, useExpiry: store.useExpiry, allowDue: store.allowDue, payMethodIds: shopMethodIds(store), shopType: store.shopType, district: store.district, thana: store.thana, setupPending: store.setupPending, smsBalance: store.smsBalance, companyId: store.companyId, companyName: store.company?.name, createdAt: store.createdAt },
+        store: { id: store.id, code: store.code, name: store.name, logo: store.logo, address: store.address, phone: store.phone, binNo: store.binNo, receiptSize: store.receiptSize, useVariants: store.useVariants, useSerials: store.useSerials, useUnitConversion: store.useUnitConversion, useSubCategories: store.useSubCategories, useExpiry: store.useExpiry, allowDue: store.allowDue, useInstallment: store.useInstallment, payMethodIds: shopMethodIds(store), shopType: store.shopType, district: store.district, thana: store.thana, setupPending: store.setupPending, smsBalance: store.smsBalance, companyId: store.companyId, companyName: store.company?.name, createdAt: store.createdAt },
         subscription: store.subscription,
         billing: {
           ...req.billing,
@@ -128,6 +128,8 @@ exports.updateStore = async (req, res, next) => {
     if (b.useExpiry !== undefined) data.useExpiry = !!b.useExpiry;
     // POS: sell on due or not, and the payment methods the shop takes
     if (b.allowDue !== undefined) data.allowDue = !!b.allowDue;
+    // installments (কিস্তি): off hides the screens and stops reminder SMS; plans and their dues are kept
+    if (b.useInstallment !== undefined) data.useInstallment = !!b.useInstallment;
     if (b.payMethodIds !== undefined) data.payMethodIds = cleanMethodIds(b.payMethodIds);
     // logo: a new picture (data: URL) replaces the old file, null removes it, absent keeps it
     const logo = imageFromBody(b.logo, "logo");
@@ -142,7 +144,7 @@ exports.updateStore = async (req, res, next) => {
     return res.status(200).json({
       status: "success",
       message: "Shop details saved",
-      data: { name: store.name, logo: store.logo, address: store.address, phone: store.phone, binNo: store.binNo, receiptSize: store.receiptSize, useVariants: store.useVariants, useSerials: store.useSerials, useUnitConversion: store.useUnitConversion, useSubCategories: store.useSubCategories, useExpiry: store.useExpiry, allowDue: store.allowDue, payMethodIds: shopMethodIds(store), shopType: store.shopType, district: store.district, thana: store.thana },
+      data: { name: store.name, logo: store.logo, address: store.address, phone: store.phone, binNo: store.binNo, receiptSize: store.receiptSize, useVariants: store.useVariants, useSerials: store.useSerials, useUnitConversion: store.useUnitConversion, useSubCategories: store.useSubCategories, useExpiry: store.useExpiry, allowDue: store.allowDue, useInstallment: store.useInstallment, payMethodIds: shopMethodIds(store), shopType: store.shopType, district: store.district, thana: store.thana },
     });
   } catch (error) {
     logger.error(`Store update error: ${error.message}`);

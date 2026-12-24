@@ -2,29 +2,38 @@ const dayjs = require("dayjs");
 const { logger } = require("../utils/logger");
 const { prisma } = require("../config/db");
 const apiError = require("../utils/apiError");
-const { toDate, tenant, ctxOf, indexBy } = require("../utils/helperFunction");
-const { nextNo } = require("../utils/stock/stockWork");
+const { toDate, tenant, ctxOf, indexBy, r2 } = require("../utils/helperFunction");
+const { nextNo, stockTransaction } = require("../utils/stock/stockWork");
+const { normSerial, byImei, formatError, existingErrors, idLabel, logEvents, STATUS_TEXT } = require("../utils/stock/serials");
+const { replaceUnit } = require("../utils/stock/warranty");
+const { returnDefective } = require("../utils/stock/adjustment");
 
 const CLAIM_STATUS = ["received", "at_service", "ready", "delivered", "replaced", "rejected"];
+const OPEN = ["received", "at_service", "ready"];
 const pLabel = (p) => (p ? (p.variantName ? `${p.name} (${p.variantName})` : p.name) : "—");
 
-/** Serial rows → with product name, stock entry, invoice and customer, and whether the warranty still runs. */
+/** Serial rows → with product name, stock entry, invoice, customer, warranty state and replacement links. */
 const serialViews = async (storeId, rows) => {
   const ids = (k) => [...new Set(rows.map((r) => r[k]).filter(Boolean))];
-  const [products, stocks, invoices, customers] = await Promise.all([
-    prisma.product.findMany({ where: { storeId, id: { in: ids("productId") } }, select: { id: true, name: true, variantName: true, warrantyMonths: true, warrantyNote: true } }),
+  const [products, stocks, invoices, customers, linked, claims] = await Promise.all([
+    prisma.product.findMany({ where: { storeId, id: { in: ids("productId") } }, select: { id: true, name: true, variantName: true, warrantyMonths: true, warrantyNote: true, serialType: true } }),
     prisma.stock.findMany({ where: { storeId, id: { in: ids("stockId") } }, select: { id: true, code: true, date: true, supplierId: true } }),
     prisma.salesInvoice.findMany({ where: { storeId, id: { in: ids("invoiceId") } }, select: { id: true, invoiceNo: true, soldDate: true } }),
     prisma.customer.findMany({ where: { storeId, id: { in: ids("customerId") } }, select: { id: true, name: true, phone: true } }),
+    prisma.serialNumber.findMany({ where: { storeId, id: { in: [...ids("replacedFromId"), ...ids("replacedById")] } }, select: { id: true, serial: true } }),
+    prisma.warrantyClaim.findMany({ where: { storeId, id: { in: ids("claimId") } }, select: { id: true, claimNo: true, replacedVia: true } }),
   ]);
   const P = indexBy(products);
   const S = indexBy(stocks);
   const I = indexBy(invoices);
   const C = indexBy(customers);
+  const U = indexBy(linked);
+  const W = indexBy(claims);
   const today = dayjs().format("YYYY-MM-DD");
   return rows.map((r) => ({
     ...r,
     productName: pLabel(P.get(r.productId)),
+    serialType: P.get(r.productId)?.serialType || "imei",
     warrantyMonths: P.get(r.productId)?.warrantyMonths || 0,
     warrantyNote: P.get(r.productId)?.warrantyNote || null,
     stockCode: S.get(r.stockId)?.code || null,
@@ -33,20 +42,65 @@ const serialViews = async (storeId, rows) => {
     customerName: C.get(r.customerId)?.name || (r.invoiceId ? "Walk-in customer" : null),
     customerPhone: C.get(r.customerId)?.phone || null,
     inWarranty: r.status === "sold" && !!r.warrantyUntil && r.warrantyUntil >= today,
+    // warranty replacement: "Replacement for <old IMEI> (claim WC-…)" / "Replaced by <new IMEI>"
+    replacedFrom: r.replacedFromId ? { id: r.replacedFromId, serial: U.get(r.replacedFromId)?.serial || null } : null,
+    replacedBy: r.replacedById ? { id: r.replacedById, serial: U.get(r.replacedById)?.serial || null } : null,
+    claimNo: W.get(r.claimId)?.claimNo || null,
+    replacedVia: r.source || (r.claimId ? W.get(r.claimId)?.replacedVia || null : null),
   }));
 };
 
-/** Find a unit by IMEI / serial (exact first, then "contains"). */
+/**
+ * History of each unit, oldest first: the stored events, plus what older units have no event for
+ * (bought on its stock entry, sold on its invoice, claims taken in before the history was kept).
+ */
+const timelines = async (storeId, views, claims) => {
+  const ids = views.map((v) => v.id);
+  if (!ids.length) return new Map();
+  const events = await prisma.serialEvent.findMany({ where: { storeId, serialId: { in: ids } }, orderBy: { createdAt: "asc" } });
+  const users = await prisma.user.findMany({ where: { id: { in: [...new Set(events.map((e) => e.userId).filter(Boolean))] } }, select: { id: true, name: true } });
+  const Us = indexBy(users);
+  const map = new Map();
+  views.forEach((v) => {
+    const list = events
+      .filter((e) => e.serialId === v.id)
+      .map((e) => ({ id: e.id, type: e.type, at: e.createdAt, refNo: e.refNo, note: e.note, by: Us.get(e.userId)?.name || null }));
+    if (!list.some((e) => ["purchased", "count_gain", "replacement"].includes(e.type))) {
+      list.push(v.stockId ? { id: `p-${v.id}`, type: "purchased", at: v.receivedDate || v.createdAt, refNo: v.stockCode, note: null } : { id: `a-${v.id}`, type: "added", at: v.createdAt, refNo: v.adjustmentRef, note: null });
+    }
+    if (v.invoiceId && v.invoiceNo && !v.replacedFromId && !list.some((e) => e.type === "sold" && e.refNo === v.invoiceNo)) {
+      list.push({ id: `s-${v.id}`, type: "sold", at: v.soldAt, refNo: v.invoiceNo, note: null });
+    }
+    claims
+      .filter((c) => c.serialId === v.id)
+      .forEach((c) => {
+        if (!list.some((e) => e.type === "claim_opened" && e.refNo === c.claimNo)) list.push({ id: `c-${c.id}`, type: "claim_opened", at: c.receivedDate, refNo: c.claimNo, note: c.problem });
+        const closed = ["delivered", "rejected", "replaced"].includes(c.status);
+        if (c.status !== "received" && !list.some((e) => (e.type === "claim_status" || e.type === "replaced") && e.refNo === c.claimNo)) {
+          list.push({ id: `cs-${c.id}`, type: "claim_status", at: (closed && c.deliveredDate) || c.updatedAt, refNo: c.claimNo, note: c.status });
+        }
+      });
+    list.sort((a, b) => dayjs(a.at).valueOf() - dayjs(b.at).valueOf());
+    map.set(v.id, list);
+  });
+  return map;
+};
+
+/** Find a unit by IMEI / serial (exact first, then "contains"), with its claims and history. */
 exports.lookup = async (req, res, next) => {
   try {
-    const q = String(req.query.q || "").trim();
+    const q = normSerial(req.query.q);
     if (q.length < 3) throw apiError.badRequest("Type at least 3 characters of the IMEI / serial");
     const where = { storeId: req.storeId };
-    let rows = await prisma.serialNumber.findMany({ where: { ...where, serial: { equals: q, mode: "insensitive" } } });
-    if (!rows.length) rows = await prisma.serialNumber.findMany({ where: { ...where, serial: { contains: q, mode: "insensitive" } }, take: 20 });
+    let rows = await prisma.serialNumber.findMany({ where: { ...where, ...byImei(q) } });
+    if (!rows.length) rows = await prisma.serialNumber.findMany({ where: { ...where, ...byImei({ contains: q }) }, take: 20 });
     const views = await serialViews(req.storeId, rows);
     const claims = rows.length ? await prisma.warrantyClaim.findMany({ where: { ...where, serialId: { in: rows.map((r) => r.id) } }, orderBy: { createdAt: "desc" } }) : [];
-    return res.status(200).json({ status: "success", data: views.map((v) => ({ ...v, claims: claims.filter((c) => c.serialId === v.id) })) });
+    const history = await timelines(req.storeId, views, claims);
+    return res.status(200).json({
+      status: "success",
+      data: views.map((v) => ({ ...v, claims: claims.filter((c) => c.serialId === v.id), history: history.get(v.id) || [] })),
+    });
   } catch (error) {
     next(error);
   }
@@ -58,7 +112,7 @@ exports.listSerials = async (req, res, next) => {
     const where = { storeId: req.storeId };
     if (req.query.productId) where.productId = req.query.productId;
     if (req.query.status) where.status = req.query.status;
-    if (req.query.q) where.serial = { contains: String(req.query.q).trim(), mode: "insensitive" };
+    if (req.query.q && normSerial(req.query.q)) Object.assign(where, byImei({ contains: normSerial(req.query.q) }));
     const rows = await prisma.serialNumber.findMany({ where, orderBy: { updatedAt: "desc" }, take: 2000 });
     return res.status(200).json({ status: "success", data: await serialViews(req.storeId, rows) });
   } catch (error) {
@@ -66,14 +120,78 @@ exports.listSerials = async (req, res, next) => {
   }
 };
 
-/** In-stock serials of a product (POS and stock-out pickers). */
+/**
+ * Check IMEIs before they are saved as new units (stock entry chips, count gain, replacement IMEI).
+ * Body: { productId, serials: [...] } → [{ input, serial, error }] per IMEI: format (by the product's
+ * identifier type), entered twice, or already in the shop ("IMEI 1234 already exists (Xiaomi 4/64, Sold on IP-SI-00001)").
+ * The same rules run again when the entry is saved.
+ */
+exports.checkSerials = async (req, res, next) => {
+  try {
+    const product = req.body.productId ? await prisma.product.findFirst({ where: { storeId: req.storeId, id: req.body.productId }, select: { serialType: true } }) : null;
+    const type = product?.serialType || "imei";
+    const inputs = (Array.isArray(req.body.serials) ? req.body.serials : []).slice(0, 500);
+    const list = inputs.map((s) => ({ input: String(s ?? ""), serial: normSerial(s) }));
+    const taken = await existingErrors(prisma, req.storeId, [...new Set(list.map((x) => x.serial).filter(Boolean))], type);
+    const seen = new Set();
+    const data = list.map((x) => {
+      let error = formatError(x.serial, type);
+      if (!error && seen.has(x.serial)) error = `${idLabel(type)} ${x.serial} is entered twice`;
+      if (!error) error = taken.find((t) => t.serial === x.serial)?.error || null;
+      seen.add(x.serial);
+      return { ...x, error };
+    });
+    return res.status(200).json({ status: "success", data });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/**
+ * Correct the numbers of a unit, whatever its status. Body: { serial } (IMEI 1, never empty) and / or { serial2 } (IMEI 2,
+ * empty removes it). The sale, customer, warranty and claims are linked by the unit's id, so they stay; its claims show
+ * the corrected IMEI 1. The old and new number go into the unit's history.
+ */
+exports.updateSerial = async (req, res, next) => {
+  try {
+    const data = await prisma.$transaction(async (tx) => {
+      const unit = await tx.serialNumber.findFirst({ where: { storeId: req.storeId, id: req.params.id } });
+      if (!unit) throw apiError.notFound("IMEI / serial not found");
+      const product = await tx.product.findFirst({ where: { storeId: req.storeId, id: unit.productId }, select: { serialType: true } });
+      const type = product?.serialType || "imei";
+      const next1 = req.body.serial === undefined ? unit.serial : normSerial(req.body.serial);
+      const next2 = req.body.serial2 === undefined ? unit.serial2 : normSerial(req.body.serial2) || null;
+      if (next1 === unit.serial && next2 === unit.serial2) return unit;
+      const err = formatError(next1, type) || (next2 && formatError(next2, type));
+      if (err) throw apiError.badRequest(err);
+      if (next1 === next2) throw apiError.badRequest("IMEI 1 and IMEI 2 are the same number");
+      const fresh = [next1, next2].filter((x) => x && x !== unit.serial && x !== unit.serial2);
+      const [taken] = await existingErrors(tx, req.storeId, fresh, type);
+      if (taken) throw apiError.badRequest(taken.error);
+      const saved = await tx.serialNumber.update({ where: { id: unit.id }, data: { serial: next1, serial2: next2 } });
+      const change = (from, to) => [from, to || "—"].filter(Boolean).join(" → ");
+      const event = { serialId: unit.id, productId: unit.productId };
+      if (next1 !== unit.serial) await tx.warrantyClaim.updateMany({ where: { storeId: req.storeId, serialId: unit.id }, data: { serial: next1 } });
+      await logEvents(tx, ctxOf(req), [
+        next1 !== unit.serial && { ...event, type: "imei_changed", note: change(unit.serial, next1) },
+        next2 !== unit.serial2 && { ...event, type: "imei2_set", note: change(unit.serial2, next2) },
+      ]);
+      return saved;
+    });
+    return res.status(200).json({ status: "success", message: "IMEI / serial saved", data });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/** In-stock serials of a product (POS, stock-out and warranty replacement pickers). */
 exports.available = async (req, res, next) => {
   try {
     if (!req.query.productId) throw apiError.badRequest("Select a product");
     const rows = await prisma.serialNumber.findMany({
       where: { storeId: req.storeId, productId: req.query.productId, status: "in_stock" },
       orderBy: { createdAt: "asc" },
-      select: { id: true, serial: true, stockId: true, createdAt: true },
+      select: { id: true, serial: true, serial2: true, stockId: true, createdAt: true },
     });
     return res.status(200).json({ status: "success", data: rows });
   } catch (error) {
@@ -81,15 +199,36 @@ exports.available = async (req, res, next) => {
   }
 };
 
-/** Serials sold on an invoice (customer return picker). */
+/** Serials sold on an invoice (customer return picker), each with the condition it comes back in by default. */
 exports.soldOnInvoice = async (req, res, next) => {
   try {
+    const where = { storeId: req.storeId };
     const rows = await prisma.serialNumber.findMany({
-      where: { storeId: req.storeId, invoiceId: req.params.invoiceId },
+      where: { ...where, invoiceId: req.params.invoiceId },
       orderBy: { serial: "asc" },
-      select: { id: true, serial: true, productId: true, status: true, warrantyUntil: true },
+      select: { id: true, serial: true, serial2: true, productId: true, status: true, warrantyUntil: true, replacedFromId: true, replacedById: true },
     });
-    return res.status(200).json({ status: "success", data: rows });
+    const claims = rows.length
+      ? await prisma.warrantyClaim.findMany({ where: { ...where, serialId: { in: rows.map((r) => r.id) }, status: { in: [...OPEN, "replaced"] } }, select: { serialId: true, claimNo: true, status: true } })
+      : [];
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    const rootOf = (r) => {
+      let u = r;
+      for (let i = 0; i < 10 && u.replacedFromId && byId.has(u.replacedFromId); i += 1) u = byId.get(u.replacedFromId);
+      return u;
+    };
+    const data = rows.map((r) => {
+      const claim = claims.find((c) => c.serialId === r.id);
+      return {
+        ...r,
+        lineProductId: rootOf(r).productId, // a warranty replacement is returned on the line of the unit it replaced
+        replacementFor: r.replacedFromId ? byId.get(r.replacedFromId)?.serial || null : null,
+        claimNo: claim?.claimNo || null,
+        claimStatus: claim?.status || null,
+        defaultCondition: claim ? "defective" : "good",
+      };
+    });
+    return res.status(200).json({ status: "success", data });
   } catch (error) {
     next(error);
   }
@@ -99,22 +238,52 @@ exports.soldOnInvoice = async (req, res, next) => {
 exports.listClaims = async (req, res, next) => {
   try {
     const where = { storeId: req.storeId };
-    if (req.query.status === "open") where.status = { in: ["received", "at_service", "ready"] };
+    if (req.query.status === "open") where.status = { in: OPEN };
     else if (CLAIM_STATUS.includes(req.query.status)) where.status = req.query.status;
     const [rows, users] = await Promise.all([
       prisma.warrantyClaim.findMany({ where, orderBy: { createdAt: "desc" }, take: 1000 }),
       prisma.user.findMany({ where: { storeId: req.storeId }, select: { id: true, name: true } }),
     ]);
+    const unitIds = [...new Set(rows.flatMap((r) => [r.replacementSerialId, r.serialId]).filter(Boolean))];
+    const units = unitIds.length ? await prisma.serialNumber.findMany({ where: { storeId: req.storeId, id: { in: unitIds } }, select: { id: true, serial: true, serial2: true, productId: true, status: true } }) : [];
+    const productIds = [...new Set(rows.map((r) => r.productId).filter(Boolean))];
+    const products = productIds.length ? await prisma.product.findMany({ where: { storeId: req.storeId, id: { in: productIds } }, select: { id: true, serialType: true } }) : [];
     const U = indexBy(users);
-    return res.status(200).json({ status: "success", data: rows.map((r) => ({ ...r, createdBy: U.get(r.createdById)?.name || "—" })) });
+    const S = indexBy(units);
+    const P = indexBy(products);
+    return res.status(200).json({
+      status: "success",
+      data: rows.map((r) => ({
+        ...r,
+        createdBy: U.get(r.createdById)?.name || "—",
+        unitStatus: S.get(r.serialId)?.status || null, // the unit taken in, as it is now (null: not in the register)
+        serial2: S.get(r.serialId)?.serial2 || null,
+        replacementSerial: S.get(r.replacementSerialId)?.serial || null,
+        serialType: P.get(r.productId)?.serialType || "imei", // for the replacement IMEI box
+      })),
+    });
   } catch (error) {
     next(error);
   }
 };
 
 /**
+ * One device, one open claim: a new claim (or one opened again) waits until the last one is delivered, replaced or not
+ * covered. `c`: { serialId, serial }; a device that is not in the register is matched by the number typed.
+ */
+const checkNoOpenClaim = async (client, storeId, c, exceptId) => {
+  if (!c.serialId && !c.serial) return; // no number: nothing to compare
+  const open = await client.warrantyClaim.findFirst({
+    where: { storeId, status: { in: OPEN }, ...(c.serialId ? { serialId: c.serialId } : { serialId: null, serial: c.serial }), ...(exceptId ? { id: { not: exceptId } } : {}) },
+    select: { claimNo: true },
+  });
+  if (open) throw apiError.conflict(`Already taken in: claim ${open.claimNo} is still open.`);
+};
+
+/**
  * Take a unit in for warranty. Body: { serial | serialId, problem, customerName?, customerPhone?, receivedDate?, note? }.
- * A unit not in the register (bought elsewhere, or before IMEI tracking) can be taken with productName.
+ * A unit in the register must be sold (not in stock, defective …). One not in the register (bought elsewhere, or
+ * before IMEI tracking) can be taken in anyway with productName; its IMEI, if given, must look like one.
  */
 exports.createClaim = async (req, res, next) => {
   try {
@@ -122,20 +291,33 @@ exports.createClaim = async (req, res, next) => {
     const problem = String(b.problem || "").trim();
     if (!problem) throw apiError.badRequest("Write the problem");
     const where = { storeId: req.storeId };
+    const typed = b.serial ? normSerial(b.serial) : "";
     let serial = null;
     if (b.serialId) serial = await prisma.serialNumber.findFirst({ where: { ...where, id: b.serialId } });
-    else if (b.serial) serial = await prisma.serialNumber.findFirst({ where: { ...where, serial: { equals: String(b.serial).trim(), mode: "insensitive" } } });
+    else if (typed) serial = await prisma.serialNumber.findFirst({ where: { ...where, ...byImei(typed) } });
+    if (b.serialId && !serial) throw apiError.notFound("IMEI / serial not found");
+    if (serial && serial.status !== "sold") {
+      throw apiError.badRequest(`IMEI ${serial.serial} is ${(STATUS_TEXT[serial.status] || serial.status).toLowerCase()}, not sold, so it can't be taken in for warranty`);
+    }
+    if (!serial && typed) {
+      const err = formatError(typed, "any");
+      if (err) throw apiError.badRequest(err);
+    }
     const product = serial ? await prisma.product.findFirst({ where: { ...where, id: serial.productId } }) : null;
     const customer = serial?.customerId ? await prisma.customer.findFirst({ where: { ...where, id: serial.customerId } }) : null;
     const productName = product ? pLabel(product) : String(b.productName || "").trim();
     if (!productName) throw apiError.badRequest("Enter the IMEI / serial, or the product name");
-    const claim = await prisma.$transaction(async (tx) =>
-      tx.warrantyClaim.create({
+    const ctx = ctxOf(req);
+    const claim = await prisma.$transaction(async (tx) => {
+      // the claim number is taken first: it holds the shop's counter, so two saves at once can't both pass the check
+      const claimNo = await nextNo(tx, ctx, "WC");
+      await checkNoOpenClaim(tx, req.storeId, { serialId: serial?.id, serial: typed });
+      const saved = await tx.warrantyClaim.create({
         data: {
           ...tenant(req),
-          claimNo: await nextNo(tx, ctxOf(req), "WC"),
+          claimNo,
           serialId: serial?.id || null,
-          serial: serial?.serial || (b.serial ? String(b.serial).trim() : null),
+          serial: serial?.serial || typed || null,
           productId: product?.id || null,
           productName,
           invoiceId: serial?.invoiceId || null,
@@ -147,8 +329,10 @@ exports.createClaim = async (req, res, next) => {
           note: b.note ? String(b.note).trim() : null,
           createdById: req.user.id,
         },
-      }),
-    );
+      });
+      if (serial) await logEvents(tx, ctx, [{ serialId: serial.id, productId: serial.productId, type: "claim_opened", refNo: saved.claimNo, claimId: saved.id, invoiceId: serial.invoiceId, note: problem.slice(0, 200) }]);
+      return saved;
+    });
     return res.status(201).json({ status: "success", message: `Claim ${claim.claimNo} saved`, data: claim });
   } catch (error) {
     logger.error(`Warranty claim error: ${error.message}`);
@@ -156,22 +340,102 @@ exports.createClaim = async (req, res, next) => {
   }
 };
 
-/** Move a claim on: status, note. Delivered / replaced / rejected sets the delivered date. */
+/**
+ * Move a claim on: status, note. Delivered / replaced / rejected sets the delivered date.
+ * A replaced claim is closed (its status stays). "Replaced" for a unit in the register goes through
+ * POST /claims/:id/replace, which hands over the new unit; here only for a unit not in the register.
+ */
 exports.updateClaim = async (req, res, next) => {
   try {
     const c = await prisma.warrantyClaim.findFirst({ where: { id: req.params.id, storeId: req.storeId } });
     if (!c) throw apiError.notFound("Claim not found");
     const data = {};
-    if (req.body.status) {
-      if (!CLAIM_STATUS.includes(req.body.status)) throw apiError.badRequest("Select a status");
-      data.status = req.body.status;
-      data.deliveredDate = ["delivered", "replaced", "rejected"].includes(req.body.status) ? toDate(req.body.deliveredDate || dayjs()) : null;
+    const status = req.body.status;
+    if (status && status !== c.status) {
+      if (!CLAIM_STATUS.includes(status)) throw apiError.badRequest("Select a status");
+      if (c.status === "replaced") throw apiError.badRequest(`${c.claimNo} is replaced, so its status can't change`);
+      if (status === "replaced" && c.serialId) throw apiError.badRequest("Choose the unit the customer gets: use Replace");
+      if (OPEN.includes(status) && !OPEN.includes(c.status)) {
+        // opened again: same rules as a new claim
+        const unit = c.serialId ? await prisma.serialNumber.findFirst({ where: { storeId: req.storeId, id: c.serialId }, select: { status: true } }) : null;
+        if (unit && unit.status !== "sold") throw apiError.badRequest(`IMEI ${c.serial} is ${(STATUS_TEXT[unit.status] || unit.status).toLowerCase()}, not sold, so ${c.claimNo} can't be opened again`);
+        await checkNoOpenClaim(prisma, req.storeId, c, c.id);
+      }
+      data.status = status;
+      data.deliveredDate = ["delivered", "replaced", "rejected"].includes(status) ? toDate(req.body.deliveredDate || dayjs()) : null;
     }
     if (req.body.note !== undefined) data.note = req.body.note ? String(req.body.note).trim() : null;
     if (req.body.problem !== undefined && String(req.body.problem).trim()) data.problem = String(req.body.problem).trim();
-    const saved = await prisma.warrantyClaim.update({ where: { id: c.id }, data });
+    const saved = await prisma.$transaction(async (tx) => {
+      const out = await tx.warrantyClaim.update({ where: { id: c.id }, data });
+      if (data.status && c.serialId) {
+        // note: the new status (received, at_service, ready, delivered, rejected)
+        await logEvents(tx, ctxOf(req), [{ serialId: c.serialId, productId: c.productId, type: "claim_status", refNo: c.claimNo, claimId: c.id, note: data.status }]);
+      }
+      return out;
+    });
     return res.status(200).json({ status: "success", message: "Claim updated", data: saved });
   } catch (error) {
+    next(error);
+  }
+};
+
+/** Replace the unit of a claim. Body: { via: shop | supplier | brand, serialId | serial, serial2?, allowOtherProduct?, note? } (see replaceUnit). */
+exports.replaceClaim = async (req, res, next) => {
+  try {
+    const result = await stockTransaction(ctxOf(req), (work) => replaceUnit(work, req.params.id, req.body || {}));
+    return res.status(200).json({
+      status: "success",
+      message: `${result.claim.claimNo} replaced: ${result.unit.serial} given for ${result.old.serial}`,
+      data: result,
+    });
+  } catch (error) {
+    logger.error(`Warranty replace error: ${error.message}`);
+    next(error);
+  }
+};
+
+/* ---------------- defective units (back to the supplier) ---------------- */
+
+/** Defective units: returned faulty by a customer, or replaced under warranty. With the loss booked on each and its supplier. */
+exports.listDefective = async (req, res, next) => {
+  try {
+    const where = { storeId: req.storeId };
+    const rows = await prisma.serialNumber.findMany({ where: { ...where, status: "defective" }, orderBy: { updatedAt: "desc" }, take: 2000 });
+    const views = await serialViews(req.storeId, rows);
+    const refs = [...new Set(rows.map((r) => r.adjustmentRef).filter(Boolean))];
+    const [losses, stocks, suppliers] = await Promise.all([
+      refs.length ? prisma.stockAdjustment.findMany({ where: { ...where, refNo: { in: refs }, adjustmentType: { in: ["defective", "warranty_replacement"] } }, select: { refNo: true, amount: true, adjustmentType: true, date: true } }) : [],
+      prisma.stock.findMany({ where: { ...where, id: { in: [...new Set(rows.map((r) => r.stockId).filter(Boolean))] } }, select: { id: true, supplierId: true } }),
+      prisma.supplier.findMany({ where, select: { id: true, name: true } }),
+    ]);
+    const St = indexBy(stocks);
+    const Su = indexBy(suppliers);
+    const data = views.map((v) => {
+      const mine = losses.filter((a) => a.refNo === v.adjustmentRef);
+      const supplierId = St.get(v.stockId)?.supplierId || null;
+      return {
+        ...v,
+        loss: r2(mine.reduce((a, x) => a + x.amount, 0)),
+        lossType: mine[0]?.adjustmentType || null,
+        lossDate: mine[0]?.date || null,
+        supplierId,
+        supplierName: Su.get(supplierId)?.name || null,
+      };
+    });
+    return res.status(200).json({ status: "success", data });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/** Send defective units back to the supplier by IMEI. Body: { serials: [...], supplierId?, reason?, date? } */
+exports.returnDefective = async (req, res, next) => {
+  try {
+    const result = await stockTransaction(ctxOf(req), (work) => returnDefective(work, req.body || {}));
+    return res.status(200).json({ status: "success", message: `${result.count} unit(s) sent back to the supplier`, data: result });
+  } catch (error) {
+    logger.error(`Defective return error: ${error.message}`);
     next(error);
   }
 };

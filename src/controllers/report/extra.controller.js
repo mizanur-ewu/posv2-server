@@ -305,6 +305,7 @@ exports.getSupplierLedger = async (req, res, next) => {
 /* ------------------------------------------------------------------ */
 
 const OUT_TYPES = ["supplier_return", "damage", "expired", "lost", "shortage"];
+const DEFECTIVE_TYPES = ["defective", "warranty_replacement"];
 
 /**
  * Per product: opening, in (received, customer returns, count gains), out (sold, supplier returns,
@@ -377,7 +378,8 @@ exports.getStockMovement = async (req, res, next) => {
       const lot = LOT.get(a.stockDetailsId);
       if (!lot) return;
       if ((a.direction || "out") === "in") add(lot.productId, a.date, "countGain", a.quantity, lot.purchasePrice, 1);
-      else add(lot.productId, a.date, OUT_TYPES.includes(a.adjustmentType) ? a.adjustmentType : "lost", a.quantity, lot.purchasePrice, -1);
+      // defective IMEI units (customer return / warranty replacement) count with damaged
+      else add(lot.productId, a.date, OUT_TYPES.includes(a.adjustmentType) ? a.adjustmentType : DEFECTIVE_TYPES.includes(a.adjustmentType) ? "damage" : "lost", a.quantity, lot.purchasePrice, -1);
     });
 
     // what the shop owns right now, per product: from the SKU cache and from the lots

@@ -21,7 +21,8 @@ router.patch("/route/:id", authenticateJWT, authorizePermission("retailers:edit"
 
 // customers & retailers (POS adds walk-in / regular customers, order pages add retailers)
 router.get("/", authenticateJWT, getAllCustomers);
-router.post("/", authenticateJWT, authorizePermission("retailers:create", "pos:create", "orders:create", "myOrders:create"), createCustomer);
-router.patch("/:id", authenticateJWT, authorizePermission("retailers:edit"), updateCustomer);
+// Sales › Customer List adds and edits customers too ("customers" permission)
+router.post("/", authenticateJWT, authorizePermission("retailers:create", "pos:create", "orders:create", "myOrders:create", "customers:create"), createCustomer);
+router.patch("/:id", authenticateJWT, authorizePermission("retailers:edit", "customers:edit"), updateCustomer);
 
 module.exports = router;

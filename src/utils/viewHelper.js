@@ -140,18 +140,39 @@ const numberMaps = async (client, { issueIds = [], orderIds = [] }) => {
   return { issueNo: new Map(issues.map((i) => [i.id, i.issueNo])), orderNo: new Map(orders.map((o) => [o.id, o.orderNo])) };
 };
 
-/** Invoices (loaded with details, and payments when withDetails) → list / detail views. */
-const invoiceViews = async (client, L, invoices, { withDetails = false } = {}) => {
+/**
+ * Sales whose IMEI units hold them (no edit / delete): a unit replaced under warranty, or an open / replaced
+ * claim. invoiceId → reason. Read per shop (few rows), not per invoice. The server checks again on save (warrantyLock).
+ */
+const warrantyLocks = async (client, storeId) => {
+  if (!storeId) return new Map();
+  const [units, claims] = await Promise.all([
+    client.serialNumber.findMany({ where: { storeId, invoiceId: { not: null }, OR: [{ replacedFromId: { not: null } }, { replacedById: { not: null } }] }, select: { invoiceId: true, serial: true } }),
+    client.warrantyClaim.findMany({ where: { storeId, invoiceId: { not: null }, status: { in: ["received", "at_service", "ready", "replaced"] } }, select: { invoiceId: true, serial: true, claimNo: true } }),
+  ]);
+  const map = new Map();
+  claims.forEach((c) => map.set(c.invoiceId, `IMEI ${c.serial} has warranty claim ${c.claimNo}`));
+  units.forEach((u) => map.set(u.invoiceId, `IMEI ${u.serial} was replaced under warranty`));
+  return map;
+};
+
+/** Invoices (loaded with details, and payments when withDetails) → list / detail views. withLocks: warranty holds for the list's edit / delete. */
+const invoiceViews = async (client, L, invoices, { withDetails = false, withLocks = false } = {}) => {
   const nos = await numberMaps(client, { issueIds: invoices.map((i) => i.issueId), orderIds: invoices.map((i) => i.salesOrderId) });
   let lots = new Map();
   let returns = [];
   let serials = [];
+  const locks = (withDetails || withLocks) && invoices.length ? await warrantyLocks(client, invoices[0].storeId) : new Map();
   if (withDetails && invoices.length) {
     const lotIds = [...new Set(invoices.flatMap((i) => i.details.map((d) => d.stockDetailsId)))];
     const [lotRows, retRows, serialRows] = await Promise.all([
-      client.stockDetails.findMany({ where: { id: { in: lotIds } }, select: { id: true, seq: true, expiryDate: true } }),
+      client.stockDetails.findMany({ where: { id: { in: lotIds } }, select: { id: true, seq: true, expiryDate: true, rootStockId: true } }),
       client.salesReturn.findMany({ where: { invoiceId: { in: invoices.map((i) => i.id) } }, include: { details: true }, orderBy: { returnDate: "asc" } }),
-      client.serialNumber.findMany({ where: { invoiceId: { in: invoices.map((i) => i.id) } }, select: { id: true, serial: true, productId: true, invoiceId: true, status: true, warrantyUntil: true }, orderBy: { serial: "asc" } }),
+      client.serialNumber.findMany({
+        where: { invoiceId: { in: invoices.map((i) => i.id) } },
+        select: { id: true, serial: true, serial2: true, productId: true, invoiceId: true, status: true, warrantyUntil: true, stockId: true, replacedFromId: true, replacedById: true, claimId: true, source: true },
+        orderBy: { serial: "asc" },
+      }),
     ]);
     lots = indexBy(lotRows);
     returns = retRows;
@@ -178,11 +199,53 @@ const invoiceViews = async (client, L, invoices, { withDetails = false } = {}) =
     // Sales History → Edit (opens the sale on the POS page) – null when it can be edited
     v.editBlockReason = invoiceEditBlockReason(inv, { issueNo: v.issueNo, orderNo: v.orderNo });
     v.deleteBlockReason = invoiceDeleteBlockReason(inv, { issueNo: v.issueNo, orderNo: v.orderNo });
+    const lock = locks.get(inv.id);
+    if (lock) {
+      v.editBlockReason ||= `${lock}, so this sale can't be edited. Make a customer return instead.`;
+      v.deleteBlockReason ||= `${lock}, so this sale can't be deleted. Make a customer return instead.`;
+    }
     if (withDetails) {
+      // IMEI units still sold on this invoice, put under the lot line they were sold from (same stock entry first,
+      // then any line of the product). A warranty replacement takes the place of the unit it replaced.
+      v.serials = serials.filter((x) => x.invoiceId === inv.id);
+      const byId = new Map(v.serials.map((x) => [x.id, x]));
+      const rootOf = (u) => {
+        let r = u;
+        for (let i = 0; i < 10 && r.replacedFromId && byId.has(r.replacedFromId); i += 1) r = byId.get(r.replacedFromId);
+        return r;
+      };
+      const sold = v.serials.filter((x) => x.status === "sold").map((u) => ({ u, root: rootOf(u) }));
+      const free = new Set(sold.map((x) => x.u.id));
+      const unitsOf = new Map(details.map((d) => [d.id, []]));
+      const fill = (sameEntry) =>
+        details.forEach((d) => {
+          const mine = unitsOf.get(d.id);
+          const cap = Math.round(d.salesQuantity - d.returnedQuantity);
+          const entry = lots.get(d.stockDetailsId)?.rootStockId;
+          sold.forEach((x) => {
+            if (mine.length >= cap || !free.has(x.u.id) || x.root.productId !== d.productId) return;
+            if (sameEntry && !(entry && x.root.stockId === entry)) return;
+            mine.push(x);
+            free.delete(x.u.id);
+          });
+        });
+      fill(true);
+      fill(false);
+      sold.filter((x) => free.has(x.u.id)).forEach((x) => {
+        const d = details.find((y) => y.productId === x.root.productId);
+        if (d) unitsOf.get(d.id).push(x);
+      });
+      const unitView = ({ u, root }) => ({
+        id: u.id,
+        serial: u.serial,
+        serial2: u.serial2,
+        warrantyUntil: u.warrantyUntil,
+        replacementFor: root.id !== u.id ? byId.get(u.replacedFromId)?.serial || root.serial : null,
+      });
       v.details = details.map((d) => {
         const sku = L.skus.get(d.stockSummaryId);
         const lot = lots.get(d.stockDetailsId);
-        return { ...d, ...L.pInfo(d.productId), sku: sku?.sku, skuDiscount: L.skuDiscount(sku), lotNo: lot?.seq, expiryDate: lot?.expiryDate };
+        return { ...d, ...L.pInfo(d.productId), sku: sku?.sku, skuDiscount: L.skuDiscount(sku), lotNo: lot?.seq, expiryDate: lot?.expiryDate, units: unitsOf.get(d.id).map(unitView) };
       });
       // grouped by SKU for printing (and by the unit it was sold in: 500 gram × 72/kg)
       const g = {};
@@ -211,20 +274,16 @@ const invoiceViews = async (client, L, invoices, { withDetails = false } = {}) =
           salePrice: d.salePrice ?? null,
           saleQty: d.saleUnitCode ? 0 : null,
         };
+        g[k].units ||= [];
+        g[k].units.push(...d.units);
         if (d.saleUnitCode) g[k].saleQty = r3(g[k].saleQty + (d.saleQty || 0));
         g[k].quantity = r3(g[k].quantity + d.salesQuantity);
         g[k].discount = r2(g[k].discount + d.discountAmount);
         g[k].total = r2(g[k].total + d.total);
         g[k].returned = r3(g[k].returned + d.returnedQuantity);
       });
-      // IMEI / serials sold on this invoice (still sold = not returned), listed under their product
-      v.serials = serials.filter((x) => x.invoiceId === inv.id);
-      const used = new Set();
-      v.grouped = Object.values(g).map((x) => {
-        const mine = v.serials.filter((sr) => sr.productId === x.productId && sr.status === "sold" && !used.has(sr.id));
-        mine.forEach((sr) => used.add(sr.id));
-        return { ...x, serials: mine.map((sr) => sr.serial), warrantyUntil: mine[0]?.warrantyUntil || null };
-      });
+      // IMEI / serials sold on this invoice (still sold = not returned), listed under their line
+      v.grouped = Object.values(g).map((x) => ({ ...x, serials: x.units.map((u) => u.serial), warrantyUntil: x.units[0]?.warrantyUntil || null }));
       v.payments = (inv.payments || []).map((p) => ({ ...p, method: L.method(p.paymentMethodId) }));
       v.returns = returns.filter((r) => r.invoiceId === inv.id);
     }
@@ -415,7 +474,8 @@ const settlementEntries = async (client, L, issue) => {
  */
 const lineRevenues = (inv) => {
   const details = inv.details || [];
-  const billDisc = inv.totalDiscount - details.reduce((a, d) => a + d.discountAmount, 0);
+  // extraCharge (installment charge, late fees) is income spread over the lines like a negative discount (0 on other sales)
+  const billDisc = inv.totalDiscount - (Number(inv.extraCharge) || 0) - details.reduce((a, d) => a + d.discountAmount, 0);
   const lineSum = details.reduce((a, d) => a + d.total, 0) || 1;
   // whole paisa per line, so totals made from them (per product, category …) add up exactly
   const revs = details.map((d) => (d.salesQuantity ? r2((d.total - (billDisc * d.total) / lineSum) * ((d.salesQuantity - d.returnedQuantity) / d.salesQuantity)) : 0));

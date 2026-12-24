@@ -114,6 +114,9 @@ const stockChecks = async (client, storeId, lotsByStock, pName) => {
     if (adjustments.some((a) => a.type === "shortage") && !blockers.length) {
       blockers.push({ kind: "salesOut", ref: null, product: adjustments.find((a) => a.type === "shortage").product });
     }
+    // IMEI units of the entry given under warranty / returned defective: the units' history depends on these lots
+    const warranty = adjs.find((a) => ids.has(a.stockDetailsId) && (["defective", "warranty_replacement"].includes(a.adjustmentType) || a.origin));
+    if (warranty) blockers.push({ kind: "warranty", ref: warranty.refNo || null, product: pName(lotById(warranty.stockDetailsId)?.productId), lotSeq: lotById(warranty.stockDetailsId)?.seq });
 
     const splits = lots.filter((l) => !l.stockId);
     const ownDiscounts = [...new Set(splits.map((l) => l.discountId).filter(Boolean))]
@@ -139,6 +142,7 @@ const stockDeleteBlockReason = (check) => {
   const b = check.blockers[0];
   if (!b) return null;
   const what = `${b.product}${b.lotSeq ? ` (lot #${b.lotSeq})` : ""}`;
+  if (b.kind === "warranty") return `${what} has an IMEI unit given under warranty or returned defective${b.ref ? ` (${b.ref})` : ""}`;
   return b.kind === "sale"
     ? `${what} was sold${b.ref ? ` in ${b.ref}` : ""}`
     : `${what} was sent out${b.ref ? ` in Sales Out ${b.ref}` : ""}`;
@@ -297,7 +301,14 @@ const createStock = async (work, payload) => {
     work.recalc(sku.id);
     const product = work.product(ln.productId);
     if (product.trackSerial) {
-      await addSerials(tx, ctx, { product: { ...product, name: work.pName(product.id) }, serials: ln.serials, quantity: ln.quantity, stockId: stock.id, purchasePrice: ln.purchasePrice });
+      await addSerials(tx, ctx, {
+        product: { ...product, name: work.pName(product.id) },
+        serials: ln.serials,
+        quantity: ln.quantity,
+        stockId: stock.id,
+        purchasePrice: ln.purchasePrice,
+        event: { type: "purchased", refNo: stock.code },
+      });
     }
   }
 

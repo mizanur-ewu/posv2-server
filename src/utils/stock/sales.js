@@ -1,7 +1,8 @@
 const dayjs = require("dayjs");
-const { r2, r3, r6, toDate, ymd } = require("../helperFunction");
+const { r2, r3, r6, toDate, ymd, today } = require("../helperFunction");
 const { fail, lotAvailable, allocate, nextNo } = require("./stockWork");
-const { takeSerials, markSold, backInStock, checkUnnamed } = require("./serials");
+const { takeSerials, markSold, backInStock, checkUnnamed, logEvents, normSerial } = require("./serials");
+const { postAdjustment } = require("./adjustment");
 const { CASH } = require("./constants");
 const { loadConverter } = require("../units");
 
@@ -255,6 +256,7 @@ const createInvoice = async (work, payload) => {
     for (const { rows, product } of serialRows) {
       await markSold(tx, rows, { invoiceId: updated.id, customerId: soldToId, soldAt: when, warrantyMonths: product.warrantyMonths || 0 });
     }
+    await logUnnamed(tx, ctx, unnamed, updated, dayjs(), " (sale edited)");
     return updated;
   }
 
@@ -282,7 +284,33 @@ const createInvoice = async (work, payload) => {
   for (const { rows, product } of serialRows) {
     await markSold(tx, rows, { invoiceId: created.id, customerId: soldToId, soldAt: when, warrantyMonths: product.warrantyMonths || 0 });
   }
+  await logEvents(tx, ctx, serialRows.flatMap(({ rows }) => rows.map((r) => ({ serialId: r.id, productId: r.productId, type: "sold", refNo: created.invoiceNo, invoiceId: created.id, at: when }))));
+  await logUnnamed(tx, ctx, unnamed, created, when);
   return created;
+};
+
+/** IMEI products sold without naming an IMEI (old units that have none): one log row per product, kept for checking. */
+const logUnnamed = (tx, ctx, unnamed, invoice, when, note = "") =>
+  logEvents(
+    tx,
+    ctx,
+    [...unnamed].filter(([, n]) => n > 0).map(([productId, n]) => ({ productId, type: "sold_without_imei", refNo: invoice.invoiceNo, invoiceId: invoice.id, note: `${n} unit(s) sold without IMEI (old stock)${note}`, at: when })),
+  );
+
+/**
+ * Why a sale's IMEI units hold it (it can't be edited or deleted), or null: a unit was replaced under warranty,
+ * or has an open / replaced warranty claim. Undoing the sale would undo the warranty work too.
+ */
+const warrantyLock = async (client, where, invoiceId) => {
+  const units = await client.serialNumber.findMany({ where: { ...where, invoiceId }, select: { id: true, serial: true, replacedFromId: true, replacedById: true } });
+  if (!units.length) return null;
+  const hit = units.find((u) => u.replacedFromId || u.replacedById);
+  if (hit) return `IMEI ${hit.serial} was replaced under warranty`;
+  const claim = await client.warrantyClaim.findFirst({
+    where: { ...where, serialId: { in: units.map((u) => u.id) }, status: { in: ["received", "at_service", "ready", "replaced"] } },
+    select: { claimNo: true, serial: true },
+  });
+  return claim ? `IMEI ${claim.serial} has warranty claim ${claim.claimNo}` : null;
 };
 
 /** Due paid after the sale. `collectionId` groups the invoices one due collection paid off. */
@@ -345,6 +373,8 @@ const updateInvoice = async (work, invoiceId, payload) => {
   const returns = await tx.salesReturn.count({ where: { ...work.where, invoiceId } });
   const reason = invoiceEditBlockReason(inv, { returns });
   if (reason) fail(`${inv.invoiceNo}: ${reason}`);
+  const lock = await warrantyLock(tx, work.where, invoiceId);
+  if (lock) fail(`${inv.invoiceNo}: ${lock}, so this sale can't be edited. Make a customer return instead.`);
   const later = inv.payments.filter((p) => p.dueCollection);
   const paidLater = r2(later.reduce((a, p) => a + p.amount, 0));
   if (later.length && (payload.soldToId || null) !== (inv.soldToId || null)) {
@@ -358,12 +388,13 @@ const updateInvoice = async (work, invoiceId, payload) => {
     if (lot) lot.soldQuantity = r3(Math.max(0, lot.soldQuantity - d.salesQuantity));
     work.recalc(d.stockSummaryId);
   });
+  const before = await tx.serialNumber.findMany({ where: { ...work.where, invoiceId, status: "sold" }, select: { id: true, productId: true } });
   await backInStock(tx, { ...work.where, invoiceId, status: "sold" });
   await tx.invoiceDetails.deleteMany({ where: { salesInvoiceId: inv.id } });
   await tx.customerPayment.deleteMany({ where: { salesInvoiceId: inv.id, dueCollection: false } });
 
   // 2) the new lines, sold into the same invoice
-  return createInvoice(work, {
+  const saved = await createInvoice(work, {
     ...payload,
     channel: "pos",
     wholeTaka: true,
@@ -371,6 +402,15 @@ const updateInvoice = async (work, invoiceId, payload) => {
     remark: inv.remark,
     replace: { id: inv.id, invoiceNo: inv.invoiceNo, paidLater, keptUnits: new Set(inv.details.filter((d) => d.saleUnitCode).map((d) => `${d.stockSummaryId}|${d.saleUnitCode}`)) },
   });
+  // history: units taken off the sale are back in stock, units added are sold
+  const after = await tx.serialNumber.findMany({ where: { ...work.where, invoiceId, status: "sold" }, select: { id: true, productId: true } });
+  const had = new Set(before.map((r) => r.id));
+  const has = new Set(after.map((r) => r.id));
+  await logEvents(tx, work.ctx, [
+    ...before.filter((r) => !has.has(r.id)).map((r) => ({ serialId: r.id, productId: r.productId, type: "back_in_stock", refNo: inv.invoiceNo, note: "Taken off the sale when it was edited" })),
+    ...after.filter((r) => !had.has(r.id)).map((r) => ({ serialId: r.id, productId: r.productId, type: "sold", refNo: inv.invoiceNo, invoiceId, note: "Added when the sale was edited" })),
+  ]);
+  return saved;
 };
 
 /**
@@ -383,6 +423,8 @@ const deleteInvoice = async (work, invoiceId) => {
   if (!inv) fail("Invoice not found");
   const reason = invoiceDeleteBlockReason(inv);
   if (reason) fail(`${inv.invoiceNo}: ${reason}`);
+  const lock = await warrantyLock(tx, work.where, invoiceId);
+  if (lock) fail(`${inv.invoiceNo}: ${lock}, so this sale can't be deleted. Make a customer return instead.`);
   await work.loadLots(inv.details.map((d) => d.stockDetailsId));
   inv.details.forEach((d) => {
     const lot = work.lot(d.stockDetailsId);
@@ -391,7 +433,9 @@ const deleteInvoice = async (work, invoiceId) => {
     work.recalc(d.stockSummaryId);
   });
   const returns = await tx.salesReturn.count({ where: { ...work.where, invoiceId } });
+  const back = await tx.serialNumber.findMany({ where: { ...work.where, invoiceId, status: "sold" }, select: { id: true, productId: true } });
   await backInStock(tx, { ...work.where, invoiceId, status: "sold" });
+  await logEvents(tx, work.ctx, back.map((r) => ({ serialId: r.id, productId: r.productId, type: "back_in_stock", refNo: inv.invoiceNo, note: "Sale deleted" })));
   await tx.salesInvoice.delete({ where: { id: invoiceId } }); // details, payments and returns cascade
   return { id: inv.id, invoiceNo: inv.invoiceNo, returns };
 };
@@ -400,9 +444,27 @@ const deleteInvoice = async (work, invoiceId) => {
 /* Customer return                                                     */
 /* ------------------------------------------------------------------ */
 
+/** The product an IMEI unit stands for on its invoice: a warranty replacement stands in for the unit it replaced. */
+const lineProductOf = async (client, where, unit) => {
+  let u = unit;
+  for (let i = 0; i < 10 && u.replacedFromId; i += 1) {
+    const prev = await client.serialNumber.findFirst({ where: { ...where, id: u.replacedFromId }, select: { id: true, productId: true, replacedFromId: true } });
+    if (!prev) break;
+    u = prev;
+  }
+  return u.productId;
+};
+
+/** A unit with an open or replaced warranty claim comes back as defective unless the user says it is good. */
+const hasWarrantyIssue = async (client, where, serialId) =>
+  !!(await client.warrantyClaim.findFirst({ where: { ...where, serialId, status: { in: ["received", "at_service", "ready", "replaced"] } }, select: { id: true } }));
+
 /**
  * A return is made against invoice lines. Stock goes back to the SAME lot. The amount is
  * adjusted against the invoice due first, the rest is refunded.
+ * IMEI products: lines[].serials = ["IMEI", …] or [{ serial, condition: "good" | "defective" }]. Good: the unit is
+ * back in stock to sell again. Defective: not sellable and not counted in stock (its cost is a "defective" loss
+ * until it goes back to the supplier). No condition: defective when the unit has an open or replaced claim.
  */
 const createReturn = async (work, { invoiceId, lines = [], paymentMethodId, reason }) => {
   const { tx, ctx } = work;
@@ -413,7 +475,7 @@ const createReturn = async (work, { invoiceId, lines = [], paymentMethodId, reas
   if (paymentMethodId) await checkMethods(tx, [paymentMethodId]);
   await work.loadLots(inv.details.map((d) => d.stockDetailsId));
   await work.loadProducts();
-  const returnedSerials = [];
+  const returnedUnits = []; // { row, condition, detail }
 
   const rows = [];
   let total = 0;
@@ -428,18 +490,29 @@ const createReturn = async (work, { invoiceId, lines = [], paymentMethodId, reas
     if (q > left + 0.0005) fail("Return qty is more than sold qty");
     const product = work.product(d.productId);
     if (product?.trackSerial) {
-      // IMEI is optional: the units that came back without one must have been sold without one
-      const list = (Array.isArray(l.serials) ? l.serials : []).map((s) => String(s).trim()).filter(Boolean);
+      // the units that came back without an IMEI must have been sold without one (old stock)
+      const given = (Array.isArray(l.serials) ? l.serials : [])
+        .map((x) => (x && typeof x === "object" ? { serial: normSerial(x.serial), condition: x.condition || null } : { serial: normSerial(x), condition: null }))
+        .filter((x) => x.serial);
+      const list = given.map((x) => x.serial);
+      if (new Set(list).size !== list.length) fail(`${work.pName(d.productId)}: an IMEI / serial is entered twice`);
       if (list.length > q) fail(`${work.pName(d.productId)}: ${list.length} IMEI / serial number(s) for ${q} unit(s)`);
-      const rows = await tx.serialNumber.findMany({ where: { ...work.where, invoiceId: inv.id, productId: d.productId, status: "sold", serial: { in: list, mode: "insensitive" } } });
-      if (rows.length !== list.length) fail(`${work.pName(d.productId)}: an IMEI / serial was not sold on this invoice`);
+      const rows = list.length ? await tx.serialNumber.findMany({ where: { ...work.where, invoiceId: inv.id, status: "sold", serial: { in: list } } }) : [];
+      for (const x of given) {
+        const r = rows.find((y) => y.serial === x.serial);
+        if (!r || (await lineProductOf(tx, work.where, r)) !== d.productId) fail(`${work.pName(d.productId)}: IMEI / serial ${x.serial} was not sold on this invoice`);
+        if (returnedUnits.some((u) => u.row.id === r.id)) fail(`IMEI / serial ${x.serial} is returned twice`);
+        if (x.condition && !["good", "defective"].includes(x.condition)) fail("Choose Good or Defective for each IMEI");
+        const condition = x.condition || ((await hasWarrantyIssue(tx, work.where, r.id)) ? "defective" : "good");
+        if (condition === "good" && r.productId !== d.productId) fail(`IMEI ${r.serial} replaced a unit of another product, so it can only come back as Defective`);
+        returnedUnits.push({ row: r, condition, detail: d });
+      }
       if (list.length < q) {
         const soldLeft = inv.details.filter((x) => x.productId === d.productId).reduce((a, x) => a + x.salesQuantity - x.returnedQuantity, 0);
         const named = await tx.serialNumber.count({ where: { ...work.where, invoiceId: inv.id, productId: d.productId, status: "sold" } });
         const free = Math.max(0, Math.round(soldLeft - named));
         if (q - list.length > free) fail(`${work.pName(d.productId)}: choose the IMEI / serial number(s) that came back`);
       }
-      returnedSerials.push(...rows.map((r) => r.id));
     }
     const amount = r2((d.total / d.salesQuantity) * q * payFactor);
     const lot = work.lot(d.stockDetailsId);
@@ -459,7 +532,34 @@ const createReturn = async (work, { invoiceId, lines = [], paymentMethodId, reas
     total += amount;
   }
 
-  if (returnedSerials.length) await backInStock(tx, { id: { in: returnedSerials } });
+  const returnNo = await nextNo(tx, ctx, "SR");
+  if (returnedUnits.length) {
+    // the sale stays in each unit's history (sales from before the history was kept get their row now)
+    const ids = returnedUnits.map((u) => u.row.id);
+    const logged = await tx.serialEvent.findMany({ where: { ...work.where, serialId: { in: ids }, invoiceId: inv.id, type: "sold" }, select: { serialId: true } });
+    const has = new Set(logged.map((e) => e.serialId));
+    const events = returnedUnits
+      .filter((u) => !has.has(u.row.id))
+      .map((u) => ({ serialId: u.row.id, productId: u.row.productId, type: "sold", refNo: inv.invoiceNo, invoiceId: inv.id, at: u.row.soldAt || inv.soldDate }));
+    for (const u of returnedUnits) {
+      if (u.condition === "good") {
+        await backInStock(tx, { id: u.row.id });
+        events.push({ serialId: u.row.id, productId: u.row.productId, type: "returned_good", refNo: returnNo, invoiceId: inv.id, note: "Back in stock" });
+      } else {
+        // back to its lot with the rest of the return, then out again as a defective loss (one ref per unit)
+        const lot = work.lot(u.detail.stockDetailsId);
+        const refNo = await nextNo(tx, ctx, "AD");
+        await postAdjustment(work, { lot, type: "defective", quantity: 1, reason: `IMEI ${u.row.serial} returned defective (${returnNo}, ${inv.invoiceNo})`, date: today(), refNo });
+        work.recalc(lot.stockSummaryId);
+        await tx.serialNumber.update({
+          where: { id: u.row.id },
+          data: { status: "defective", invoiceId: null, customerId: null, soldAt: null, warrantyUntil: null, adjustmentRef: refNo },
+        });
+        events.push({ serialId: u.row.id, productId: u.row.productId, type: "returned_defective", refNo: returnNo, invoiceId: inv.id, note: `Defective, not sellable (${refNo})` });
+      }
+    }
+    await logEvents(tx, ctx, events);
+  }
 
   // never more than what is left of the invoice (rounding of the last unit)
   const totalAmount = r2(Math.min(total, inv.totalAmount - inv.returnedAmount));
@@ -476,7 +576,7 @@ const createReturn = async (work, { invoiceId, lines = [], paymentMethodId, reas
   return tx.salesReturn.create({
     data: {
       ...work.tenant,
-      returnNo: await nextNo(tx, ctx, "SR"),
+      returnNo,
       invoiceId,
       customerId: inv.soldToId,
       totalAmount,
@@ -493,6 +593,7 @@ const createReturn = async (work, { invoiceId, lines = [], paymentMethodId, reas
 };
 
 module.exports = {
+  warrantyLock,
   updateInvoice,
   invoiceEditBlockReason,
   recalcDue,

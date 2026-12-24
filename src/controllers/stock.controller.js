@@ -23,6 +23,7 @@ const {
 const { loadLookups, skuViews, skuView } = require("../utils/viewHelper");
 const { supplierBalances } = require("../utils/stock/supplierBalance");
 const { factorOf } = require("../utils/units");
+const { normSerial, byImei } = require("../utils/stock/serials");
 
 /** Entry lots (own + split) grouped by stock entry. */
 const groupByRoot = (lots) => {
@@ -332,7 +333,7 @@ exports.lookupCode = async (req, res, next) => {
     const serial =
       sku || product
         ? null
-        : await prisma.serialNumber.findFirst({ where: { ...where, serial: { equals: c, mode: "insensitive" } } });
+        : await prisma.serialNumber.findFirst({ where: { ...where, ...byImei(normSerial(c)) } }); // IMEI 1 or IMEI 2, stored normalised
     if (serial) {
       if (serial.status !== "in_stock") {
         return res.status(200).json({ status: "success", data: { type: "serial_unavailable", serial: serial.serial, serialStatus: serial.status } });

@@ -11,6 +11,8 @@ const { storeTransaction } = require("../utils/storeTransaction");
 const { createInvoice, updateInvoice, receivePayment, deleteInvoice } = require("../utils/stock/sales");
 const { loadLookups, invoiceViews } = require("../utils/viewHelper");
 const { couponForSale } = require("../services/coupon");
+const installment = require("../services/installment/installment");
+const { sendPlanSms } = require("../services/installment/sms");
 
 const INVOICE_LIST = { details: true };
 const INVOICE_FULL = { details: { orderBy: { line: "asc" } }, payments: { orderBy: { line: "asc" } } };
@@ -41,7 +43,7 @@ exports.getAllInvoices = async (req, res, next) => {
       loadLookups(prisma, req.storeId),
       prisma.salesInvoice.findMany({ where, include: INVOICE_LIST, orderBy: { soldDate: "desc" } }),
     ]);
-    const data = await invoiceViews(prisma, L, invoices);
+    const data = await invoiceViews(prisma, L, invoices, { withLocks: true });
     return res.status(200).json({ status: "success", results: data.length, data });
   } catch (error) {
     logger.error(`Invoices retrieval error: ${error.message}`);
@@ -163,13 +165,17 @@ exports.createPosInvoice = async (req, res, next) => {
     await posGuard(req, req.body);
 
     const store = await prisma.store.findUnique({ where: { id: req.storeId }, select: { allowDue: true } });
-    const invoice = await stockTransaction(ctxOf(req), async (work) => {
+    // installment sale (optional body.installment): needs its own right; what is not paid now goes on the plan
+    const inst = req.body.installment && typeof req.body.installment === "object" ? req.body.installment : null;
+    if (inst && !roleCan(req.role, req.subscription, "installments", "create")) throw apiError.forbidden("You can't sell on installments");
+    let plan = null;
+    let invoice = await stockTransaction(ctxOf(req), async (work) => {
       // coupon (optional): {} without one, so the sale is saved exactly as before
       const coupon = await couponForSale(work.tx, req.storeId, { ...req.body, customerId: soldToId });
-      return createInvoice(work, {
+      const inv = await createInvoice(work, {
         channel: "pos",
         wholeTaka: true,
-        allowDue: store?.allowDue !== false,
+        allowDue: inst ? true : store?.allowDue !== false,
         soldToId: soldToId || null,
         lines,
         billDiscount: Number(billDiscount) || 0,
@@ -177,9 +183,17 @@ exports.createPosInvoice = async (req, res, next) => {
         payments: Array.isArray(payments) ? payments : [],
         ...coupon,
       });
+      if (!inst) return inv;
+      const made = await installment.createPlan(work.tx, ctxOf(req), inv.id, inst);
+      plan = made;
+      return { ...inv, ...made.invoice };
     });
     const data = await invoiceDetailView(prisma, req.storeId, invoice.id);
-    logger.info(`POS invoice ${invoice.invoiceNo} created by ${req.user.id}`);
+    if (plan) {
+      data.installmentPlan = { id: plan.plan.id, planNo: plan.plan.planNo };
+      sendPlanSms(req.storeId, { plan: plan.plan, view: installment.viewOf(plan.plan, plan.invoice, plan.settings), createdById: req.user.id });
+    }
+    logger.info(`POS invoice ${invoice.invoiceNo} created by ${req.user.id}${plan ? ` on installments (${plan.plan.planNo})` : ""}`);
     // thank-you SMS to a known customer (only if the shop turned it on; queued, never blocks the sale)
     if (invoice.soldToId) {
       const c = await prisma.customer.findUnique({ where: { id: invoice.soldToId }, select: { name: true, phone: true } });
@@ -208,6 +222,9 @@ exports.updatePosInvoice = async (req, res, next) => {
   try {
     const original = await prisma.salesInvoice.findFirst({ where: { id: req.params.id, storeId: req.storeId }, include: { details: true } });
     if (!original) throw apiError.notFound("Invoice not found");
+    if (await prisma.installmentPlan.findUnique({ where: { salesInvoiceId: original.id }, select: { id: true } })) {
+      throw apiError.badRequest("This is an installment sale, so it can't be edited. Use a customer return or change the plan instead.");
+    }
     await posGuard(req, req.body, original);
     const { soldToId, lines = [], billDiscount = 0, vatPercent = 0, payments = [] } = req.body;
     const store = await prisma.store.findUnique({ where: { id: req.storeId }, select: { allowDue: true } });
@@ -247,6 +264,12 @@ exports.receivePayment = async (req, res, next) => {
 /** Delete a POS sale for good (stock goes back to its lots). */
 exports.deleteInvoice = async (req, res, next) => {
   try {
+    // an installment sale can go only while no installment was taken on it (the plan goes with it)
+    const plan = await prisma.installmentPlan.findUnique({ where: { salesInvoiceId: req.params.id }, select: { planNo: true, storeId: true } });
+    if (plan && plan.storeId === req.storeId) {
+      const taken = await prisma.customerPayment.count({ where: { salesInvoiceId: req.params.id, dueCollection: true } });
+      if (taken) throw apiError.badRequest("Installments were already collected on this sale, so it can't be deleted. Cancel the plan or make a return instead.");
+    }
     const result = await stockTransaction(ctxOf(req), (work) => deleteInvoice(work, req.params.id));
     logger.info(`Invoice ${result.invoiceNo} deleted by ${req.user.id}`);
     return res.status(200).json({ status: "success", message: `${result.invoiceNo} deleted`, data: result });

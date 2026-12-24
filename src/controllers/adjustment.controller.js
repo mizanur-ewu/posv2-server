@@ -8,6 +8,7 @@ const {
   adjustStockEntry,
   updateAdjustment,
   deleteAdjustment,
+  systemReason,
 } = require("../utils/stock/adjustment");
 const { loadLookups } = require("../utils/viewHelper");
 
@@ -48,7 +49,8 @@ exports.getAllAdjustments = async (req, res, next) => {
           stockId: lot?.rootStockId || null,
           stockCode: lot?.rootStockId ? ST.get(lot.rootStockId)?.code || null : null,
           lotAvailable: lot ? lotAvailable(lot) : 0,
-          manual: a.adjustmentType !== "shortage",
+          manual: !systemReason(a), // made by the app (shortage, defective IMEI units): not edited or deleted here
+          lockReason: systemReason(a),
           sku: sku?.sku,
           sellingPrice: sku?.sellingPrice,
           lotNo: lot?.seq,

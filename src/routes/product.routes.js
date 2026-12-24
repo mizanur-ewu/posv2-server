@@ -3,6 +3,8 @@ const {
   getAllProduct,
   createProduct,
   updateProduct,
+  checkDeleteProduct,
+  deleteProduct,
   getMasters,
   createMaster,
   updateMaster,
@@ -23,5 +25,7 @@ router.delete("/master/:kind/:id", authenticateJWT, authorizePermission("product
 router.get("/", authenticateJWT, getAllProduct);
 router.post("/", authenticateJWT, authorizePermission("products:create"), createProduct);
 router.patch("/:id", authenticateJWT, authorizePermission("products:edit"), updateProduct);
+router.get("/:id/deleteCheck", authenticateJWT, authorizePermission("products:delete"), checkDeleteProduct);
+router.delete("/:id", authenticateJWT, authorizePermission("products:delete"), deleteProduct);
 
 module.exports = router;

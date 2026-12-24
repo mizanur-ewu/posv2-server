@@ -6,13 +6,14 @@ const PAGES = [
   { key: "dashboard", label: "Dashboard", actions: ["view"] },
   { key: "pos", label: "New Sales / POS Sales", actions: ["view", "create", "changePrice", "discount"] },
   { key: "invoices", label: "Sales History", actions: ["view", "create", "cancel", "edit", "delete"] },
+  { key: "customers", label: "Customer List", actions: ["view", "create", "edit"] },
   { key: "returns", label: "Customer Returns", actions: ["view", "create"] },
   { key: "stock", label: "Add Stock / Stock History", actions: ["view", "create", "edit", "delete"] },
   { key: "adjustments", label: "Stock Return and Adjustment", actions: ["view", "create", "edit", "delete"] },
   { key: "inventory", label: "Current Stock", actions: ["view"] },
   { key: "discounts", label: "Discount", actions: ["view", "create", "edit"] },
   { key: "barcodes", label: "Barcodes Print", actions: ["view"] },
-  { key: "products", label: "Products, Categories, Brand, Unit", actions: ["view", "create", "edit"] },
+  { key: "products", label: "Products, Categories, Brand, Unit", actions: ["view", "create", "edit", "delete"] },
   { key: "supplierPayments", label: "Supplier Payments", actions: ["view", "create"] },
   { key: "customerDues", label: "Due", actions: ["view", "create", "delete"] },
   { key: "expenses", label: "Expense", actions: ["view", "create", "edit", "delete"] },
@@ -28,10 +29,11 @@ const PAGES = [
   { key: "settings", label: "Settings", actions: ["view", "edit"] },
   { key: "coupons", label: "Coupons", actions: ["view", "create", "edit", "delete"] },
   { key: "smsCampaign", label: "SMS Campaign", actions: ["view", "create"] },
+  { key: "installments", label: "Installments", actions: ["view", "create", "collect", "manage"] },
 ];
 
 /** Pages each subscription plan opens (same as the frontend's AppContext). */
-const COMMON = ["dashboard", "products", "stock", "adjustments", "inventory", "discounts", "barcodes", "supplierPayments", "customerDues", "expenses", "invoices", "returns", "reports", "settings", "cashClosing", "warranty"];
+const COMMON = ["dashboard", "products", "stock", "adjustments", "inventory", "discounts", "barcodes", "supplierPayments", "customerDues", "expenses", "invoices", "returns", "reports", "settings", "cashClosing", "warranty", "installments", "customers"];
 const DEALER = ["retailers", "employees", "myOrders", "orders", "issues", "settlement"];
 // Marketing: coupons are used at POS; SMS campaigns go to any customer
 const MODULE_PAGES = {
@@ -60,6 +62,7 @@ const defaultRoles = () => {
         issues: ["view", "create", "cancel"],
         settlement: ["view", "create", "changePrice"],
         cashClosing: ["view", "create"],
+        installments: ["view", "create", "collect"],
       },
     },
     {
@@ -76,6 +79,8 @@ const defaultRoles = () => {
         barcodes: ["view"],
         cashClosing: ["create"],
         warranty: ["view", "create"],
+        installments: ["view", "create", "collect"],
+        customers: ["view", "create"],
       },
     },
     // Sales rep: signs in to work with their own orders only

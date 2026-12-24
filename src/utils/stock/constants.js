@@ -1,11 +1,18 @@
-/** Stock return & adjustment types. "shortage" is created by a sales return (settlement) only. */
+/**
+ * Stock return & adjustment types. "shortage" is created by a sales return (settlement) only.
+ * system: made by the app, never added / edited / deleted by hand. "defective" (an IMEI unit a customer
+ * returned as faulty) and "warranty_replacement" (a shop-stock unit given for a warranty claim) are losses
+ * until the faulty unit goes back to the supplier: then they become a "supplier_return".
+ */
 const ADJUSTMENT_TYPES = {
   supplier_return: { label: "Return to supplier", direction: "out" },
   damage: { label: "Damaged", direction: "out" },
   expired: { label: "Expired", direction: "out" },
   lost: { label: "Lost / missing", direction: "out" },
   count_gain: { label: "Count gain (found)", direction: "in" },
-  shortage: { label: "SR / delivery shortage", direction: "out" },
+  shortage: { label: "SR / delivery shortage", direction: "out", system: true },
+  defective: { label: "Defective (customer return)", direction: "out", system: true },
+  warranty_replacement: { label: "Warranty replacement", direction: "out", system: true },
 };
 
 /** Default payment method when none is given (global payment method ids). */

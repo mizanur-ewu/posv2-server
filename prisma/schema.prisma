@@ -82,6 +82,8 @@ enum AdjustmentType {
   lost
   count_gain
   shortage // created by sales return (settlement) only
+  defective // an IMEI unit came back from a customer as faulty (sales return); system only, a loss until the supplier takes it back
+  warranty_replacement // a shop-stock unit given to a customer for a warranty claim; system only, a loss until the supplier takes the old unit back
 }
 
 enum AdjustmentDirection {
@@ -115,6 +117,7 @@ enum SerialStatus {
   damaged
   lost
   supplier_returned
+  defective // faulty: came back from the customer, or replaced under warranty. Not sellable, not counted in stock
 }
 
 enum ClaimStatus {
@@ -338,6 +341,8 @@ model Store {
   useSubCategories     Boolean               @default(false) // products can have a sub category under their category
   useExpiry            Boolean               @default(true) // stock lots can have an expiry date (expiry report, expiring alerts, "Expired" adjustment)
   allowDue             Boolean               @default(true) // POS: a named customer may pay part now and owe the rest
+  useInstallment       Boolean               @default(false) // কিস্তি: sell in installments (menu, POS button, reports, reminder SMS)
+  installmentSettings  Json                  @default("{}") // defaults, late fee and reminder SMS (src/services/installment/schedule.js normSettings)
   payMethodIds         String[]              @default([]) // payment methods the shop takes at POS; empty = DEFAULT_SHOP_METHODS
   smsBalance           Int                   @default(0) // SMS credits left (topped up by the platform)
   smsSettings          Json                  @default("{}") // { events: { sale, payment, dailySummary }, templates: {…}, ownerPhone }
@@ -382,10 +387,12 @@ model Store {
   notifications       Notification[]
   counters            Counter[]
   serialNumbers       SerialNumber[]
+  serialEvents        SerialEvent[]
   warrantyClaims      WarrantyClaim[]
   cashClosings        CashClosing[]
   coupons             Coupon[]
   smsCampaigns        SmsCampaign[]
+  installmentPlans    InstallmentPlan[]
 
   @@unique([id, companyId])
 }
@@ -588,6 +595,7 @@ model Product {
   hasVariants    Boolean        @default(false)
   // IMEI / serial and warranty
   trackSerial    Boolean        @default(false) // one serial per unit, entered at stock entry, scanned at sale
+  serialType     String         @default("imei") // trackSerial: "imei", "imei2" (two IMEIs per device) or "serial"; any code of 4+ characters
   warrantyMonths Int? // 0 / null = no warranty
   warrantyNote   String? // e.g. "Brand warranty, service centre only"
   createdById    String
@@ -709,6 +717,7 @@ model StockAdjustment {
   amount         Decimal             @default(0) @db.Decimal(14, 2) // cost value (shortage: selling value)
   reason         String?
   supplierId     String? // supplier return
+  origin         String? // a supplier_return made from a defective / warranty_replacement loss (the IMEI unit went back): what it was
   issueId        String? // shortage from a sales return
   employeeId     String? // shortage charged to
   date           DateTime            @db.Date
@@ -998,41 +1007,43 @@ model SalesOrderDetails {
 // totalDue    = totalAmount − returnedAmount − (totalPaid − refundedAmount)
 // ---------------------------------------------------------------------
 model SalesInvoice {
-  id             String            @id @default(cuid())
-  invoiceNo      String // {storeCode}-SI-00001
-  channel        SalesChannel
-  soldById       String // user who recorded it
-  soldToId       String? // Customer; null = walk-in (POS only)
-  srId           String?
-  deliveryManId  String?
-  issueId        String?
-  salesOrderId   String?
-  soldDate       DateTime          @default(now())
-  subtotal       Decimal           @default(0) @db.Decimal(14, 2)
-  vatPercent     Decimal           @default(0) @db.Decimal(5, 2)
-  vatAmount      Decimal           @default(0) @db.Decimal(14, 2)
-  totalDiscount  Decimal           @default(0) @db.Decimal(14, 2)
-  voucherAmount  Decimal           @default(0) @db.Decimal(14, 2) // coupon discount (couponId)
-  couponId       String? // Coupon used on this sale (POS)
-  couponCode     String? // the code as it was at the sale
-  roundOff       Decimal           @default(0) @db.Decimal(14, 2) // POS: paisa dropped to whole taka (inside totalDiscount, but not a discount given)
-  totalAmount    Decimal           @db.Decimal(14, 2)
-  totalPaid      Decimal           @default(0) @db.Decimal(14, 2)
-  totalDue       Decimal           @default(0) @db.Decimal(14, 2)
-  returnedAmount Decimal           @default(0) @db.Decimal(14, 2)
-  refundedAmount Decimal           @default(0) @db.Decimal(14, 2)
-  changeReturned Decimal           @default(0) @db.Decimal(14, 2)
-  viaApp         Boolean           @default(false)
-  fromSettlement Boolean           @default(false) // created by a sales return (settlement)
-  remark         String?
-  storeId        String
-  companyId      String
-  createdAt      DateTime          @default(now())
-  updatedAt      DateTime          @updatedAt
-  store          Store             @relation(fields: [storeId, companyId], references: [id, companyId], onDelete: Cascade)
-  details        InvoiceDetails[]
-  payments       CustomerPayment[]
-  returns        SalesReturn[]
+  id              String            @id @default(cuid())
+  invoiceNo       String // {storeCode}-SI-00001
+  channel         SalesChannel
+  soldById        String // user who recorded it
+  soldToId        String? // Customer; null = walk-in (POS only)
+  srId            String?
+  deliveryManId   String?
+  issueId         String?
+  salesOrderId    String?
+  soldDate        DateTime          @default(now())
+  subtotal        Decimal           @default(0) @db.Decimal(14, 2)
+  vatPercent      Decimal           @default(0) @db.Decimal(5, 2)
+  vatAmount       Decimal           @default(0) @db.Decimal(14, 2)
+  totalDiscount   Decimal           @default(0) @db.Decimal(14, 2)
+  voucherAmount   Decimal           @default(0) @db.Decimal(14, 2) // coupon discount (couponId)
+  couponId        String? // Coupon used on this sale (POS)
+  couponCode      String? // the code as it was at the sale
+  roundOff        Decimal           @default(0) @db.Decimal(14, 2) // POS: paisa dropped to whole taka (inside totalDiscount, but not a discount given)
+  totalAmount     Decimal           @db.Decimal(14, 2)
+  totalPaid       Decimal           @default(0) @db.Decimal(14, 2)
+  totalDue        Decimal           @default(0) @db.Decimal(14, 2)
+  returnedAmount  Decimal           @default(0) @db.Decimal(14, 2)
+  refundedAmount  Decimal           @default(0) @db.Decimal(14, 2)
+  changeReturned  Decimal           @default(0) @db.Decimal(14, 2)
+  extraCharge     Decimal           @default(0) @db.Decimal(14, 2) // installment charge + late fees, inside totalAmount (0 for every other sale)
+  viaApp          Boolean           @default(false)
+  fromSettlement  Boolean           @default(false) // created by a sales return (settlement)
+  remark          String?
+  storeId         String
+  companyId       String
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+  store           Store             @relation(fields: [storeId, companyId], references: [id, companyId], onDelete: Cascade)
+  details         InvoiceDetails[]
+  payments        CustomerPayment[]
+  returns         SalesReturn[]
+  installmentPlan InstallmentPlan?
 
   @@unique([storeId, invoiceNo])
   @@index([storeId, soldDate])
@@ -1145,51 +1156,83 @@ model SalesReturnDetails {
 // ---------------------------------------------------------------------
 // One row per unit of a serial-tracked product. Costing stays FIFO by lot; this is the unit register.
 model SerialNumber {
-  id            String       @id @default(cuid())
-  serial        String // IMEI / serial, as typed or scanned
-  productId     String
-  stockId       String? // the stock entry it came in with
-  purchasePrice Decimal?     @db.Decimal(14, 2)
-  status        SerialStatus @default(in_stock)
-  invoiceId     String? // sold on
-  customerId    String?
-  soldAt        DateTime?
-  warrantyUntil DateTime?    @db.Date
-  adjustmentRef String? // damaged / lost / supplier return ref
-  note          String?
-  storeId       String
-  companyId     String
-  createdAt     DateTime     @default(now())
-  updatedAt     DateTime     @updatedAt
-  store         Store        @relation(fields: [storeId, companyId], references: [id, companyId], onDelete: Cascade)
+  id             String        @id @default(cuid())
+  serial         String // IMEI / serial, normalised: no spaces or dashes, upper case (DB check SerialNumber_serial_normalized)
+  serial2        String? // IMEI 2 of a dual-SIM device (same rules); the unit is still one row, found by either number
+  productId      String
+  stockId        String? // the stock entry it came in with
+  purchasePrice  Decimal?      @db.Decimal(14, 2)
+  status         SerialStatus  @default(in_stock)
+  invoiceId      String? // sold on
+  customerId     String?
+  soldAt         DateTime?
+  warrantyUntil  DateTime?     @db.Date
+  adjustmentRef  String? // damaged / lost / supplier return ref; defective: the loss adjustment (defective / warranty_replacement)
+  note           String?
+  // warranty replacement: the unit given (replacedFrom = the faulty one) and the faulty one (replacedBy = the unit given)
+  replacedFromId String?
+  replacedById   String?
+  claimId        String? // the warranty claim it was replaced in / given for
+  source         String? // null: came in by stock entry or count; "supplier" / "brand": given by them as a replacement, never shop stock
+  storeId        String
+  companyId      String
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+  store          Store         @relation(fields: [storeId, companyId], references: [id, companyId], onDelete: Cascade)
+  events         SerialEvent[]
 
   @@unique([storeId, serial])
+  @@unique([storeId, serial2])
   @@index([storeId, productId, status])
   @@index([invoiceId])
 }
 
+// History of one IMEI unit: purchased, sold, returned, claim opened / status, replaced, sent to supplier …
+// serialId is empty only for "sold_without_imei": IMEI products sold from old stock that has no IMEI.
+model SerialEvent {
+  id        String        @id @default(cuid())
+  serialId  String?
+  productId String?
+  type      String // purchased, count_gain, sold, back_in_stock, returned_good, returned_defective, claim_opened, claim_status, replaced, replacement, stock_out, sent_to_supplier, sold_without_imei
+  refNo     String? // the document: ST / SI / SR / WC / AD number
+  invoiceId String?
+  claimId   String?
+  note      String?
+  userId    String?
+  storeId   String
+  companyId String
+  createdAt DateTime      @default(now())
+  serial    SerialNumber? @relation(fields: [serialId], references: [id], onDelete: Cascade)
+  store     Store         @relation(fields: [storeId, companyId], references: [id, companyId], onDelete: Cascade)
+
+  @@index([serialId, createdAt])
+  @@index([storeId, type, createdAt])
+}
+
 // A unit brought back for warranty service.
 model WarrantyClaim {
-  id            String      @id @default(cuid())
-  claimNo       String // {storeCode}-WC-00001
-  serialId      String?
-  serial        String?
-  productId     String?
-  productName   String
-  invoiceId     String?
-  customerName  String?
-  customerPhone String?
-  problem       String
-  status        ClaimStatus @default(received)
-  receivedDate  DateTime    @db.Date
-  deliveredDate DateTime?   @db.Date
-  note          String?
-  createdById   String
-  storeId       String
-  companyId     String
-  createdAt     DateTime    @default(now())
-  updatedAt     DateTime    @updatedAt
-  store         Store       @relation(fields: [storeId, companyId], references: [id, companyId], onDelete: Cascade)
+  id                  String      @id @default(cuid())
+  claimNo             String // {storeCode}-WC-00001
+  serialId            String?
+  serial              String?
+  productId           String?
+  productName         String
+  invoiceId           String?
+  customerName        String?
+  customerPhone       String?
+  problem             String
+  status              ClaimStatus @default(received)
+  receivedDate        DateTime    @db.Date
+  deliveredDate       DateTime?   @db.Date
+  note                String?
+  replacementSerialId String? // status replaced: the unit the customer got
+  replacedVia         String? // shop | supplier | brand
+  createdById         String
+  storeId             String
+  companyId           String
+  createdAt           DateTime    @default(now())
+  updatedAt           DateTime    @updatedAt
+  store               Store       @relation(fields: [storeId, companyId], references: [id, companyId], onDelete: Cascade)
 
   @@unique([storeId, claimNo])
   @@index([storeId, status])
@@ -1295,4 +1338,116 @@ model SmsCampaign {
   store       Store    @relation(fields: [storeId, companyId], references: [id, companyId], onDelete: Cascade)
 
   @@index([storeId, createdAt])
+}
+
+// ---------------------------------------------------------------------
+// কিস্তি (installment sales)
+// The sale is an ordinary SalesInvoice: its totalAmount includes the installment charge (extraCharge) and every
+// payment is a CustomerPayment, so dues, statements and cash stay right. The plan keeps the terms and the
+// schedule; what each installment has received is worked out from the invoice due, oldest first
+// (src/services/installment/schedule.js), so a payment taken on the Dues page counts too.
+// ---------------------------------------------------------------------
+model InstallmentPlan {
+  id                String                @id @default(cuid())
+  planNo            String // {storeCode}-IN-00001
+  salesInvoiceId    String                @unique
+  customerId        String
+  cashPrice         Decimal               @db.Decimal(14, 2) // the bill before the installment charge
+  downPayment       Decimal               @default(0) @db.Decimal(14, 2) // paid at the sale (or before the plan, when a due sale was turned into one)
+  chargeType        String                @default("none") // none | fixed | percent (flat, on cash price − down payment)
+  chargeRate        Decimal               @default(0) @db.Decimal(10, 2) // percent, or taka for fixed
+  chargeAmount      Decimal               @default(0) @db.Decimal(14, 2)
+  financed          Decimal               @db.Decimal(14, 2) // to pay in installments = cash price − down payment + charge
+  count             Int // installments when the plan was made
+  frequency         String                @default("monthly") // daily | weekly | monthly
+  firstDueDate      DateTime              @db.Date
+  skipWeekday       Int? // daily plans: this weekday has no installment (0 = Sunday … 5 = Friday)
+  status            String                @default("active") // active | cancelled (completed / overdue / defaulted are worked out)
+  customerNid       String?
+  guarantorName     String?
+  guarantorPhone    String?
+  guarantorNid      String?
+  guarantorAddress  String?
+  guarantorRelation String?
+  docs              Json                  @default("{}") // { customerPhoto, customerNidFront, customerNidBack, guarantorNidFront, guarantorNidBack }: private file names
+  note              String?
+  settleDiscount    Decimal               @default(0) @db.Decimal(14, 2) // discount given when it was paid off early
+  closedAt          DateTime?
+  createdById       String
+  storeId           String
+  companyId         String
+  createdAt         DateTime              @default(now())
+  updatedAt         DateTime              @updatedAt
+  store             Store                 @relation(fields: [storeId, companyId], references: [id, companyId], onDelete: Cascade)
+  invoice           SalesInvoice          @relation(fields: [salesInvoiceId], references: [id], onDelete: Cascade)
+  schedule          InstallmentSchedule[]
+  fees              InstallmentFee[]
+  history           InstallmentHistory[]
+  reminders         InstallmentReminder[]
+
+  @@unique([storeId, planNo])
+  @@index([storeId, status])
+  @@index([customerId])
+}
+
+// One installment: number, date and amount. What it has received is worked out, not stored.
+model InstallmentSchedule {
+  id      String          @id @default(cuid())
+  planId  String
+  no      Int
+  dueDate DateTime        @db.Date
+  amount  Decimal         @db.Decimal(14, 2)
+  storeId String
+  plan    InstallmentPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
+
+  @@unique([planId, no])
+  @@index([storeId, dueDate])
+}
+
+// Late fee: added to the invoice (and paid) or waived, always by a person at collection time.
+model InstallmentFee {
+  id          String          @id @default(cuid())
+  planId      String
+  no          Int // installment it was for
+  amount      Decimal         @db.Decimal(14, 2)
+  status      String // paid | waived
+  createdById String
+  storeId     String
+  createdAt   DateTime        @default(now())
+  plan        InstallmentPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
+
+  @@index([planId])
+  @@index([storeId, createdAt])
+}
+
+// What happened to a plan: created, rescheduled, goods returned, paid off early, cancelled …
+model InstallmentHistory {
+  id          String          @id @default(cuid())
+  planId      String
+  action      String // create | collect | reschedule | return | settle | cancel | fee | fee_waive | docs | convert
+  note        String?
+  data        Json            @default("{}")
+  createdById String?
+  storeId     String
+  createdAt   DateTime        @default(now())
+  plan        InstallmentPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
+
+  @@index([planId, createdAt])
+}
+
+// Reminder SMS sent for an installment, so each one goes once: kind b3 = 3 days before, d0 = on the day, a7 = 7 days after.
+model InstallmentReminder {
+  id         String          @id @default(cuid())
+  planId     String
+  scheduleId String
+  kind       String
+  sentOn     DateTime        @db.Date
+  smsLogId   String?
+  status     String // the SMS status when it was queued: queued | skipped
+  storeId    String
+  createdAt  DateTime        @default(now())
+  plan       InstallmentPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
+
+  @@unique([scheduleId, kind])
+  @@index([storeId, sentOn])
 }

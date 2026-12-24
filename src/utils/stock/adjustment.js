@@ -2,7 +2,7 @@ const dayjs = require("dayjs");
 const { r2, r3, toDate, today } = require("../helperFunction");
 const { ADJUSTMENT_TYPES } = require("./constants");
 const { fail, lotAvailable, allocate, nextNo, sweepDiscounts } = require("./stockWork");
-const { addSerials, takeSerials, markGone, backInStock, checkUnnamed } = require("./serials");
+const { addSerials, takeSerials, markGone, backInStock, checkUnnamed, cleanSerials, byImei, logEvents, STATUS_TEXT } = require("./serials");
 
 /* ------------------------------------------------------------------ */
 /* Stock return & adjustment                                           */
@@ -16,6 +16,7 @@ const supplierOfLot = async (work, lot) => {
 };
 
 const postAdjustment = async (work, { lot, type, quantity, reason, supplierId, date, refNo }) => {
+  // also used for the system losses (defective customer return, warranty replacement): one IMEI unit each
   const meta = ADJUSTMENT_TYPES[type];
   lot.adjustQuantity = r3(lot.adjustQuantity + (meta.direction === "out" ? quantity : -quantity));
   return work.tx.stockAdjustment.create({
@@ -38,8 +39,17 @@ const postAdjustment = async (work, { lot, type, quantity, reason, supplierId, d
 
 const checkType = (type) => {
   const meta = ADJUSTMENT_TYPES[type];
-  if (!meta || type === "shortage") fail("Select an adjustment type");
+  if (!meta || meta.system) fail("Select an adjustment type");
   return meta;
+};
+
+/** Why an adjustment can't be edited or deleted by hand (made by the app), or null. */
+const systemReason = (a) => {
+  if (a.adjustmentType === "shortage") return "Shortages come from Sales Return and can only change there";
+  if (a.adjustmentType === "defective") return "This defective unit came from a customer return. Send it back to the supplier from Defective units instead";
+  if (a.adjustmentType === "warranty_replacement") return "This unit was given for a warranty claim. Send the faulty unit back to the supplier from Defective units instead";
+  if (a.origin) return "This is a defective IMEI unit sent back to the supplier, so it can't be changed";
+  return null;
 };
 
 /**
@@ -79,8 +89,10 @@ const createAdjustment = async (work, { type, skuId, lotId, quantity, reason, su
     records.push(await postAdjustment(work, { lot: work.lot(lot.id), type, quantity: lq, reason, supplierId, date: when, refNo }));
   }
   work.recalc(skuId);
-  if (outRows) await markGone(work.tx, outRows, type, refNo);
-  if (named && meta.direction === "in") await addSerials(work.tx, work.ctx, { product: named, serials, quantity: q, adjustmentRef: refNo, purchasePrice: picks[0].lot.purchasePrice });
+  if (outRows) await markGone(work.tx, outRows, type, refNo, work.ctx, meta.label);
+  if (named && meta.direction === "in") {
+    await addSerials(work.tx, work.ctx, { product: named, serials, quantity: q, adjustmentRef: refNo, purchasePrice: picks[0].lot.purchasePrice, event: { type: "count_gain", refNo } });
+  }
   return { refNo, records };
 };
 
@@ -124,8 +136,10 @@ const adjustStockEntry = async (work, { stockId, type, items = [], reason, date 
     const outRows = named && meta.direction === "out" ? await takeSerials(work.tx, work.ctx, { product: named, serials: i.serials, quantity: r3(i.quantity) }) : null;
     records.push(await postAdjustment(work, { lot, type, quantity: r3(i.quantity), reason, supplierId: stock.supplierId, date: when, refNo }));
     work.recalc(lot.stockSummaryId);
-    if (outRows) await markGone(work.tx, outRows, type, refNo);
-    if (named && meta.direction === "in") await addSerials(work.tx, work.ctx, { product: named, serials: i.serials, quantity: r3(i.quantity), adjustmentRef: refNo, purchasePrice: lot.purchasePrice });
+    if (outRows) await markGone(work.tx, outRows, type, refNo, work.ctx, meta.label);
+    if (named && meta.direction === "in") {
+      await addSerials(work.tx, work.ctx, { product: named, serials: i.serials, quantity: r3(i.quantity), adjustmentRef: refNo, purchasePrice: lot.purchasePrice, event: { type: "count_gain", refNo } });
+    }
   }
   return { refNo, records };
 };
@@ -134,7 +148,7 @@ const adjustStockEntry = async (work, { stockId, type, items = [], reason, date 
 const updateAdjustment = async (work, id, { type, quantity, reason, date }) => {
   const a = await work.tx.stockAdjustment.findFirst({ where: { ...work.where, id } });
   if (!a) fail("Adjustment not found");
-  if (a.adjustmentType === "shortage") fail("Shortages come from Sales Return and can only change there");
+  if (systemReason(a)) fail(systemReason(a));
   const newType = type || a.adjustmentType;
   const meta = checkType(newType);
   if (meta.direction !== (a.direction || "out")) fail("A stock-out adjustment cannot become a stock-in one. Delete it and add a new one.");
@@ -169,7 +183,7 @@ const updateAdjustment = async (work, id, { type, quantity, reason, date }) => {
 const deleteAdjustment = async (work, id) => {
   const a = await work.tx.stockAdjustment.findFirst({ where: { ...work.where, id } });
   if (!a) fail("Adjustment not found");
-  if (a.adjustmentType === "shortage") fail("Shortages come from Sales Return and can’t be deleted here");
+  if (systemReason(a)) fail(systemReason(a));
   const [first] = await work.loadLots([a.stockDetailsId]);
   await work.loadProducts();
   const serialProduct = first && work.product(first.productId)?.trackSerial ? first.productId : null;
@@ -189,8 +203,11 @@ const deleteAdjustment = async (work, id) => {
       }
       await work.tx.stockAdjustment.delete({ where: { id: s.id } });
     }
-    if (out) await backInStock(work.tx, { ...work.where, adjustmentRef: a.refNo, productId: serialProduct });
-    else await work.tx.serialNumber.deleteMany({ where: { ...work.where, adjustmentRef: a.refNo, productId: serialProduct, status: "in_stock" } });
+    if (out) {
+      const back = await work.tx.serialNumber.findMany({ where: { ...work.where, adjustmentRef: a.refNo, productId: serialProduct }, select: { id: true, productId: true } });
+      await backInStock(work.tx, { ...work.where, adjustmentRef: a.refNo, productId: serialProduct });
+      await logEvents(work.tx, work.ctx, back.map((r) => ({ serialId: r.id, productId: r.productId, type: "back_in_stock", refNo: a.refNo, note: "Adjustment deleted" })));
+    } else await work.tx.serialNumber.deleteMany({ where: { ...work.where, adjustmentRef: a.refNo, productId: serialProduct, status: "in_stock" } });
     return a;
   }
   const [lot] = await work.loadLots([a.stockDetailsId]);
@@ -202,6 +219,60 @@ const deleteAdjustment = async (work, id) => {
   }
   await work.tx.stockAdjustment.delete({ where: { id } });
   return a;
+};
+
+/**
+ * Send defective IMEI units back to the supplier (by IMEI). A unit whose loss is booked (a customer
+ * returned it as defective, or a shop-stock unit was given in its place under warranty) turns that loss
+ * into a return to supplier, so the supplier owes its cost. A unit the supplier / brand already replaced
+ * (no loss booked) only changes status. Each unit: status "supplier_returned" and a history row.
+ * supplierId: optional, else the supplier of the stock entry the unit came in with.
+ */
+const returnDefective = async (work, { serials, supplierId, reason, date }) => {
+  const { tx, ctx } = work;
+  const list = cleanSerials(serials);
+  if (!list.length) fail("Scan or choose the defective IMEI(s) to send back");
+  if (supplierId && !(await tx.supplier.findFirst({ where: { ...work.where, id: supplierId }, select: { id: true } }))) fail("Supplier not found");
+  const rows = await tx.serialNumber.findMany({ where: { ...work.where, ...byImei({ in: list }) } });
+  for (const s of list) {
+    const r = rows.find((x) => x.serial === s || x.serial2 === s);
+    if (!r) fail(`IMEI / serial ${s} is not in the register`);
+    if (r.status !== "defective") fail(`IMEI ${s} is ${STATUS_TEXT[r.status] || r.status}, not defective: only defective units are sent back here`);
+  }
+  const when = date ? dayjs(date).format("YYYY-MM-DD") : today();
+  const note = reason ? String(reason).trim().slice(0, 200) : "";
+  const events = [];
+  let credited = 0;
+  for (const r of rows) {
+    let ref = null;
+    const losses = r.adjustmentRef
+      ? await tx.stockAdjustment.findMany({ where: { ...work.where, refNo: r.adjustmentRef, adjustmentType: { in: ["defective", "warranty_replacement"] } } })
+      : [];
+    if (losses.length) {
+      const entry = r.stockId ? await tx.stock.findFirst({ where: { ...work.where, id: r.stockId }, select: { supplierId: true } }) : null;
+      const supplier = supplierId || entry?.supplierId || null;
+      if (!supplier) fail(`IMEI ${r.serial}: choose the supplier it goes back to`);
+      for (const a of losses) {
+        await tx.stockAdjustment.update({
+          where: { id: a.id },
+          data: {
+            adjustmentType: "supplier_return",
+            origin: a.adjustmentType,
+            supplierId: supplier,
+            date: toDate(when),
+            reason: [a.reason, `IMEI ${r.serial} sent back to supplier`, note].filter(Boolean).join(" · ").slice(0, 500),
+            updatedById: ctx.userId,
+          },
+        });
+        credited = r2(credited + a.amount);
+      }
+      ref = r.adjustmentRef;
+    }
+    await tx.serialNumber.update({ where: { id: r.id }, data: { status: "supplier_returned" } });
+    events.push({ serialId: r.id, productId: r.productId, type: "sent_to_supplier", refNo: ref, note: note || null });
+  }
+  await logEvents(tx, ctx, events);
+  return { count: rows.length, credited };
 };
 
 /* ------------------------------------------------------------------ */
@@ -308,6 +379,9 @@ const endDiscount = async (work, id) => {
 
 module.exports = {
   ADJUSTMENT_TYPES,
+  postAdjustment,
+  systemReason,
+  returnDefective,
   createAdjustment,
   adjustStockEntry,
   updateAdjustment,

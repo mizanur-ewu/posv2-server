@@ -6,6 +6,7 @@ const { r2, r3, tenant, ctxOf } = require("../utils/helperFunction");
 const { stockTransaction, nextCounter } = require("../utils/stock/stockWork");
 const { createStock } = require("../utils/stock/stockEntry");
 const { standardUnit } = require("../utils/units");
+const { productDeleteCheck, deleteProduct } = require("../utils/productDelete");
 const { imageFromBody, withUpload } = require("../utils/uploads");
 
 /* ---------------- products ---------------- */
@@ -122,6 +123,8 @@ const productFields = async (req, existing) => {
     trackSerial: !!trackSerial,
     warrantyMonths: Math.max(0, Math.min(120, parseInt(warrantyMonths, 10) || 0)) || null,
     warrantyNote: warrantyNote ? String(warrantyNote).trim().slice(0, 200) : null,
+    // what identifies each unit: "imei", "imei2" (two IMEIs per device) or "serial" (any code of 4+ characters)
+    serialType: ["imei", "imei2", "serial"].includes(req.body.serialType) ? req.body.serialType : existing?.serialType || "imei",
   };
   if (!clean.name) throw apiError.badRequest("Product name is required");
   if (!unitId || !(await prisma.unit.findFirst({ where: { ...where, id: unitId } }))) throw apiError.badRequest("Select a unit");
@@ -135,7 +138,7 @@ const productFields = async (req, existing) => {
 };
 
 /** Fields every variant takes from its parent. */
-const SHARED = ["name", "categoryId", "subCategoryId", "brandId", "unitId", "vatPercent", "trackSerial", "warrantyMonths", "warrantyNote"];
+const SHARED = ["name", "categoryId", "subCategoryId", "brandId", "unitId", "vatPercent", "trackSerial", "serialType", "warrantyMonths", "warrantyNote"];
 const shared = (p) => Object.fromEntries(SHARED.map((k) => [k, p[k]]));
 
 /** One variant line from the body: { id?, variantName, barcode, purchasePrice, sellingPrice, status, initialStock } */
@@ -180,10 +183,10 @@ exports.createProduct = async (req, res, next) => {
     const store = await prisma.store.findUnique({ where: { id: req.storeId }, select: { useVariants: true, useSerials: true } });
     if (variants.length && !store.useVariants) throw apiError.badRequest("Turn on product variants in Settings first");
     if (clean.trackSerial && !store.useSerials) throw apiError.badRequest("Turn on IMEI / serial numbers in Settings first");
-    // IMEI is optional: opening stock of an IMEI product is units without an IMEI
+    // every unit of an IMEI product comes in with its IMEI: its stock is added with a Stock Entry, not as opening stock
     const quantity = Number(req.body.initialStock) || 0;
-    if (clean.trackSerial && (!Number.isInteger(quantity) || variants.some((v) => !Number.isInteger(Number(v.initialStock) || 0)))) {
-      throw apiError.badRequest("IMEI / serial products are counted in whole units");
+    if (clean.trackSerial && (quantity > 0 || variants.some((v) => (Number(v.initialStock) || 0) > 0))) {
+      throw apiError.badRequest("IMEI / serial products get their stock from a Stock Entry, where each unit's IMEI is entered. Save the product without opening stock.");
     }
     if (!variants.length && quantity > 0 && !(clean.sellingPrice > 0)) throw apiError.badRequest("Enter a selling price for the opening stock");
     const vList = variants.map((v) => ({ ...variantFields(v, clean), initialStock: Number(v.initialStock) || 0 }));
@@ -313,6 +316,30 @@ exports.updateProduct = async (req, res, next) => {
     return res.status(200).json({ status: "success", message: "Product updated", data: product });
   } catch (error) {
     logger.error(`Product update error: ${error.message}`);
+    next(error);
+  }
+};
+
+/** Before deleting: { canDelete, reasons: [{ kind, count, refs }], removes: { variants, openingStock, openingQty } }. */
+exports.checkDeleteProduct = async (req, res, next) => {
+  try {
+    const check = await productDeleteCheck(prisma, req.storeId, req.params.id);
+    if (!check) throw apiError.notFound("Product not found");
+    const { canDelete, reasons, removes } = check;
+    return res.status(200).json({ status: "success", data: { canDelete, reasons, removes } });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/** Delete a product (or one variant) that nothing uses; see utils/productDelete.js for what stops it. */
+exports.deleteProduct = async (req, res, next) => {
+  try {
+    const data = await deleteProduct(ctxOf(req), req.params.id);
+    logger.info(`Product ${data.code} (${data.id}) deleted by ${req.user.id}`);
+    return res.status(200).json({ status: "success", message: "Product deleted", data });
+  } catch (error) {
+    logger.error(`Product delete error: ${error.message}`);
     next(error);
   }
 };

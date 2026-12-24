@@ -180,7 +180,8 @@ exports.getDashboard = async (req, res, next) => {
       adj[a.adjustmentType].count += 1;
       adj[a.adjustmentType].amount = r2(adj[a.adjustmentType].amount + a.amount);
     });
-    const stockLoss = r2(["damage", "expired", "lost"].reduce((a, k) => a + (adj[k]?.amount || 0), 0) - (adj.count_gain?.amount || 0));
+    // defective IMEI units (customer return / warranty replacement) are a loss until they go back to the supplier
+    const stockLoss = r2(["damage", "expired", "lost", "defective", "warranty_replacement"].reduce((a, k) => a + (adj[k]?.amount || 0), 0) - (adj.count_gain?.amount || 0));
 
     const moneyIn = collections.total;
     const moneyOut = r2(refunded + storeExpense + tripExpense + purchase.supplierPaid);
