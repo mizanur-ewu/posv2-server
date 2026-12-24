@@ -1,8 +1,7 @@
-const dayjs = require("dayjs");
 const { logger } = require("../utils/logger");
 const { prisma } = require("../config/db");
 const apiError = require("../utils/apiError");
-const { r2, toDate, tenant, indexBy } = require("../utils/helperFunction");
+const { r2, toDate, tenant, indexBy, pastDay } = require("../utils/helperFunction");
 
 /* ---------------- expense categories ---------------- */
 
@@ -124,7 +123,7 @@ const expenseFields = async (req) => {
   return {
     categoryId,
     amount: r2(amount),
-    date: toDate(date || dayjs()),
+    date: toDate(pastDay(date)),
     paymentMethodId: paymentMethodId || null,
     remark: String(remark || "").trim(),
   };

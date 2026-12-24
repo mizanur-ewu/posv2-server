@@ -1,7 +1,9 @@
 const dayjs = require("dayjs");
 const { prisma } = require("../../config/db");
 const { logger } = require("../../utils/logger");
-const { r2 } = require("../../utils/helperFunction");
+const { r2, enDigits, sumBy } = require("../../utils/helperFunction");
+const { moneyMoves } = require("../../utils/money");
+const { CASH } = require("../../utils/stock/constants");
 const provider = require("./provider");
 
 /**
@@ -22,7 +24,7 @@ const FREE_TYPES = new Set(["otp", "subscription", "test"]);
 /* ---------------- numbers and length ---------------- */
 /** Any Bangladeshi mobile form → 8801XXXXXXXXX, or null. */
 const bdNumber = (phone) => {
-  let d = String(phone || "").replace(/\D/g, "");
+  let d = enDigits(phone).replace(/\D/g, "").replace(/^00/, "");
   if (d.startsWith("880")) d = d.slice(2);
   if (d.length === 10 && d.startsWith("1")) d = `0${d}`;
   return /^01[3-9]\d{8}$/.test(d) ? `88${d}` : null;
@@ -182,11 +184,22 @@ const maskCode = (sms) => (sms.type === "otp" ? sms.message.replace(/\b\d{4,8}\b
 const forgetCode = (sms, data) => (sms.type === "otp" ? { ...data, message: maskCode(sms) } : data);
 
 /** Send what is queued. Credits are taken before sending and given back if the gateway refuses. */
+const nextBatch = async (take) => {
+  // password codes first (they work for 10 minutes), then what a shop's own sales and dues say, campaigns last:
+  // thousands of campaign messages of one shop don't hold up everybody else's
+  const rows = [];
+  for (const type of [{ in: [...FREE_TYPES] }, { notIn: [...FREE_TYPES, "campaign"] }, "campaign"]) {
+    if (rows.length >= take) break;
+    rows.push(...(await prisma.smsLog.findMany({ where: { status: "queued", type }, orderBy: { createdAt: "asc" }, take: take - rows.length })));
+  }
+  return rows;
+};
+
 const processQueue = async () => {
   if (busy) return;
   busy = true;
   try {
-    const queued = await prisma.smsLog.findMany({ where: { status: "queued" }, orderBy: { createdAt: "asc" }, take: 25 });
+    const queued = await nextBatch(25);
     if (!queued.length) return;
     const setting = await prisma.platformSetting.findUnique({ where: { id: "default" }, select: { smsLive: true } });
     // A server without the gateway keys leaves the queue alone: another server on the same database
@@ -199,31 +212,44 @@ const processQueue = async () => {
       return;
     }
     for (const sms of queued) {
-      // claim it, so a second server process never sends the same message
-      const claimed = await prisma.smsLog.updateMany({ where: { id: sms.id, status: "queued" }, data: { status: "sending" } });
-      if (!claimed.count) continue;
-      if (!setting?.smsLive) {
-        await prisma.smsLog.update({ where: { id: sms.id }, data: forgetCode(sms, { status: "test", sentAt: new Date(), providerRef: "TEST MODE" }) });
-        logger.info(`SMS (test mode) to ${sms.to}: ${maskCode(sms)}`);
-        continue;
-      }
-      const chargeable = sms.storeId && !FREE_TYPES.has(sms.type);
-      if (chargeable && !sms.charged) {
-        const taken = await prisma.store.updateMany({ where: { id: sms.storeId, smsBalance: { gte: sms.parts } }, data: { smsBalance: { decrement: sms.parts } } });
-        if (!taken.count) {
-          await prisma.smsLog.update({ where: { id: sms.id }, data: { status: "skipped", error: "No SMS balance" } });
+      let taken = false; // credits taken for this message
+      let sent = false;
+      try {
+        // claim it, so a second server process never sends the same message
+        const claimed = await prisma.smsLog.updateMany({ where: { id: sms.id, status: "queued" }, data: { status: "sending" } });
+        if (!claimed.count) continue;
+        if (!setting?.smsLive) {
+          await prisma.smsLog.update({ where: { id: sms.id }, data: forgetCode(sms, { status: "test", sentAt: new Date(), providerRef: "TEST MODE" }) });
+          logger.info(`SMS (test mode) to ${sms.to}: ${maskCode(sms)}`);
           continue;
         }
+        const chargeable = sms.storeId && !FREE_TYPES.has(sms.type);
+        if (chargeable && !sms.charged) {
+          const paid = await prisma.store.updateMany({ where: { id: sms.storeId, smsBalance: { gte: sms.parts } }, data: { smsBalance: { decrement: sms.parts } } });
+          taken = paid.count > 0;
+          if (!taken) {
+            await prisma.smsLog.update({ where: { id: sms.id }, data: { status: "skipped", error: "No SMS balance" } });
+            continue;
+          }
+        }
+        const result = await provider.send(sms.to, sms.message);
+        sent = result.ok;
+        const attempts = sms.attempts + 1;
+        if (result.ok) {
+          await prisma.smsLog.update({ where: { id: sms.id }, data: forgetCode(sms, { status: "sent", sentAt: new Date(), attempts, charged: !!chargeable, providerRef: result.ref, error: null }) });
+          continue;
+        }
+        if (taken) await prisma.store.update({ where: { id: sms.storeId }, data: { smsBalance: { increment: sms.parts } } });
+        taken = false;
+        const giveUp = !result.retry || attempts >= 3;
+        await prisma.smsLog.update({ where: { id: sms.id }, data: giveUp ? forgetCode(sms, { status: "failed", attempts, charged: false, error: result.error }) : { status: "queued", attempts, charged: false, error: result.error } });
+      } catch (e) {
+        // one message that breaks must not stop the others; not sent yet: the credits go back and it is tried again
+        logger.error(`SMS ${sms.id} error: ${e.message}`);
+        if (sent) continue;
+        if (taken) await prisma.store.update({ where: { id: sms.storeId }, data: { smsBalance: { increment: sms.parts } } });
+        await prisma.smsLog.updateMany({ where: { id: sms.id, status: "sending" }, data: sms.attempts >= 2 ? forgetCode(sms, { status: "failed", attempts: sms.attempts + 1, error: "Could not be sent" }) : { status: "queued", attempts: sms.attempts + 1 } });
       }
-      const result = await provider.send(sms.to, sms.message);
-      const attempts = sms.attempts + 1;
-      if (result.ok) {
-        await prisma.smsLog.update({ where: { id: sms.id }, data: forgetCode(sms, { status: "sent", sentAt: new Date(), attempts, charged: !!chargeable, providerRef: result.ref, error: null }) });
-        continue;
-      }
-      if (chargeable) await prisma.store.update({ where: { id: sms.storeId }, data: { smsBalance: { increment: sms.parts } } });
-      const giveUp = !result.retry || attempts >= 3;
-      await prisma.smsLog.update({ where: { id: sms.id }, data: giveUp ? forgetCode(sms, { status: "failed", attempts, charged: false, error: result.error }) : { status: "queued", attempts, charged: false, error: result.error } });
     }
   } catch (e) {
     logger.error(`SMS worker error: ${e.message}`);
@@ -253,17 +279,19 @@ const sendDailySummaries = async () => {
     const s = shopSmsSettings(store);
     if (!s.events.daily_summary || !s.ownerPhone) continue;
     const where = { storeId: store.id };
-    const [inv, cash, exp] = await Promise.all([
+    const day = dayjs().format("YYYY-MM-DD");
+    // money by its business date, the same figures as the cash book of today
+    const [inv, moves, trips] = await Promise.all([
       prisma.salesInvoice.aggregate({ where: { ...where, soldDate: { gte: start } }, _sum: { totalAmount: true, returnedAmount: true, totalDue: true }, _count: { _all: true } }),
-      prisma.customerPayment.aggregate({ where: { ...where, createdAt: { gte: start } }, _sum: { amount: true } }),
-      prisma.expense.aggregate({ where: { ...where, createdAt: { gte: start } }, _sum: { amount: true } }),
+      moneyMoves(prisma, store.id, { from: day, to: day }),
+      prisma.productIssue.aggregate({ where: { ...where, status: "settled", settledAt: { gte: start } }, _sum: { totalExpense: true } }),
     ]);
     await shopEvent(store.id, "daily_summary", s.ownerPhone, {
       date: dayjs().format("DD MMM"),
       sales: Number(inv._sum.totalAmount || 0) - Number(inv._sum.returnedAmount || 0),
       invoices: inv._count._all,
-      cash: Number(cash._sum.amount || 0),
-      expense: Number(exp._sum.amount || 0),
+      cash: r2(sumBy(moves.filter((m) => m.methodId === CASH), (m) => m.in)),
+      expense: r2(sumBy(moves.filter((m) => m.kind === "expense"), (m) => m.out) + Number(trips._sum.totalExpense || 0)),
       due: Number(inv._sum.totalDue || 0),
     });
   }
@@ -310,6 +338,7 @@ module.exports = {
   saleItemsText,
   withItems,
   queueSms,
+  maskCode,
   shopEvent,
   processQueue,
   startSmsWorker,

@@ -25,8 +25,9 @@ exports.getAllCustomers = async (req, res, next) => {
     const A = indexBy(areas);
     const R = indexBy(routes);
     const E = indexBy(employees);
+    const S = indexBy(sums, "soldToId");
     const data = customers.map((c) => {
-      const s = sums.find((x) => x.soldToId === c.id);
+      const s = S.get(c.id);
       return {
         ...c,
         area: A.get(c.areaId)?.name,

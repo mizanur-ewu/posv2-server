@@ -1,9 +1,10 @@
 const dayjs = require("dayjs");
-const { r2, r3, r6, toDate, today } = require("../helperFunction");
+const { r2, r3, r6, toDate, today, pastDay } = require("../helperFunction");
 const { ADJUSTMENT_TYPES } = require("./constants");
 const { loadConverter } = require("../units");
 const { fail, lotAvailable, nextNo } = require("./stockWork");
-const { addSerials } = require("./serials");
+const { addSerials, backInStock } = require("./serials");
+const apiError = require("../apiError");
 
 /* ------------------------------------------------------------------ */
 /* helpers on the lots of one entry                                    */
@@ -25,16 +26,40 @@ const lotMinQty = (lot, entryLots) =>
   r3(Math.max(0, splitOutQty(lot, entryLots) + lot.soldQuantity + lot.issuedQuantity + lot.adjustQuantity));
 
 /**
+ * What a line of an entry cost: received quantity × purchase price. Bought in another unit (100 gross at 1,000), the
+ * lot's price per piece is rounded (6.944444), so the amount comes from what the entry said: 100 × 1,000.
+ */
+const lineValue = (l, receivedQty) => {
+  const factor = Number(l.entryFactor) || 0;
+  const entryQty = Number(l.entryQty) || 0;
+  if (factor > 0 && entryQty > 0 && Math.abs(entryQty * factor - receivedQty) < 0.0005) {
+    const price = r2(l.purchasePrice * factor);
+    if (Math.abs(price - l.purchasePrice * factor) <= factor * 0.0000006) return entryQty * price;
+  }
+  return receivedQty * l.purchasePrice;
+};
+
+/** What the supplier takes off for goods sent back: their cost plus the entry's VAT (it was bought with VAT). Not rounded. */
+const returnValue = (amount, stock) => amount * (1 + (Number(stock?.vatPercent) || 0) / 100);
+
+/** Value of the new / edited lines of an entry, VAT included. */
+const linesTotal = (lines, vatPercent) => {
+  const sub = r2(lines.reduce((a, l) => a + lineValue({ ...l, purchasePrice: r6(l.purchasePrice) }, r3(l.quantity)), 0));
+  return r2(sub + (sub * (Number(vatPercent) || 0)) / 100);
+};
+
+/**
  * Totals of one stock entry.
  * stock, entryLots (own + split lots), payments of the entry, supplier-return adjustments on its lots.
  */
 const stockTotalsFrom = ({ stock, entryLots, payments, returns }) => {
   const own = entryLots.filter((l) => l.stockId === stock.id);
-  const subtotal = r2(own.reduce((a, l) => a + (l.quantity + splitOutQty(l, entryLots)) * l.purchasePrice, 0));
+  const subtotal = r2(own.reduce((a, l) => a + lineValue(l, r3(l.quantity + splitOutQty(l, entryLots))), 0));
   const vat = r2((subtotal * (stock.vatPercent || 0)) / 100);
   const total = r2(subtotal + vat);
   const paid = r2(payments.reduce((a, p) => a + p.amount, 0));
-  const returned = r2(returns.reduce((a, x) => a + x.amount, 0));
+  // sent back to this entry's supplier: with its VAT; to another one: at cost
+  const returned = r2(returns.reduce((a, x) => a + ((x.supplierId || null) === (stock.supplierId || null) ? returnValue(x.amount, stock) : x.amount), 0));
   return { subtotal, vat, total, paid, returned, due: r2(total - returned - paid), lines: own.length };
 };
 
@@ -66,6 +91,15 @@ const usedLotIds = async (client, storeId, lots, entryLots) => {
 const stockChecks = async (client, storeId, lotsByStock, pName) => {
   const allIds = [...lotsByStock.values()].flatMap((lots) => lots.map((l) => l.id));
   const discountIds = [...new Set([...lotsByStock.values()].flatMap((lots) => lots.map((l) => l.discountId).filter(Boolean)))];
+  // IMEI units of these entries that are no longer simply in stock (sold, given under warranty, taken out …)
+  const units = lotsByStock.size
+    ? await client.serialNumber.findMany({
+        where: { storeId, stockId: { in: [...lotsByStock.keys()] }, OR: [{ status: { not: "in_stock" } }, { replacedById: { not: null } }, { replacedFromId: { not: null } }] },
+        select: { serial: true, stockId: true, productId: true, status: true, invoiceId: true, adjustmentRef: true, replacedById: true, replacedFromId: true },
+      })
+    : [];
+  const unitInvIds = [...new Set(units.map((u) => u.invoiceId).filter(Boolean))];
+  const unitInvoices = unitInvIds.length ? new Map((await client.salesInvoice.findMany({ where: { storeId, id: { in: unitInvIds } }, select: { id: true, invoiceNo: true } })).map((i) => [i.id, i.invoiceNo])) : new Map();
   const [inv, iss, adjs, discounts] = allIds.length
     ? await Promise.all([
         client.invoiceDetails.findMany({
@@ -118,6 +152,15 @@ const stockChecks = async (client, storeId, lotsByStock, pName) => {
     const warranty = adjs.find((a) => ids.has(a.stockDetailsId) && (["defective", "warranty_replacement"].includes(a.adjustmentType) || a.origin));
     if (warranty) blockers.push({ kind: "warranty", ref: warranty.refNo || null, product: pName(lotById(warranty.stockDetailsId)?.productId), lotSeq: lotById(warranty.stockDetailsId)?.seq });
 
+    // sales take the oldest lot, whichever unit is handed over: a unit of this entry can be sold while its lots are untouched
+    const refs = new Set(adjustments.map((a) => a.refNo).filter(Boolean));
+    for (const u of units.filter((x) => x.stockId === stockId)) {
+      const product = `${pName(u.productId)} (IMEI ${u.serial})`;
+      if (u.status === "sold") blockers.push({ kind: "sale", ref: unitInvoices.get(u.invoiceId) || null, product });
+      else if (u.status === "defective" || u.replacedById || u.replacedFromId) blockers.push({ kind: "warranty", ref: null, product });
+      else if (!u.adjustmentRef || !refs.has(u.adjustmentRef)) blockers.push({ kind: "taken", ref: u.adjustmentRef || null, product });
+    }
+
     const splits = lots.filter((l) => !l.stockId);
     const ownDiscounts = [...new Set(splits.map((l) => l.discountId).filter(Boolean))]
       .map((id) => discounts.find((d) => d.id === id))
@@ -142,6 +185,7 @@ const stockDeleteBlockReason = (check) => {
   const b = check.blockers[0];
   if (!b) return null;
   const what = `${b.product}${b.lotSeq ? ` (lot #${b.lotSeq})` : ""}`;
+  if (b.kind === "taken") return `${what} was taken out of stock${b.ref ? ` (${b.ref})` : ""}`;
   if (b.kind === "warranty") return `${what} has an IMEI unit given under warranty or returned defective${b.ref ? ` (${b.ref})` : ""}`;
   return b.kind === "sale"
     ? `${what} was sold${b.ref ? ` in ${b.ref}` : ""}`
@@ -234,12 +278,18 @@ const toProductUnits = async (work, lines) => {
 
 const entryFields = (ln) => ({ entryUnitName: ln.entryUnitName || null, entryFactor: ln.entryFactor || null, entryQty: ln.entryQty ?? null });
 
+const checkVat = (v) => {
+  if (!(Number(v || 0) >= 0 && Number(v || 0) <= 100)) fail("VAT must be between 0 and 100%");
+};
+
 const checkLines = async (work, lines) => {
   const products = await work.loadProducts();
   lines.forEach((ln) => {
+    checkVat(ln.vatPercent);
+    if (ln.expiryDate && !dayjs(ln.expiryDate).isValid()) fail("Select a valid date");
     if (!products.has(ln.productId)) fail("Product not found");
     if (products.get(ln.productId).hasVariants) fail(`${work.pName(ln.productId)}: pick one of its variants (size, colour …)`);
-    if (!(Number(ln.quantity) > 0)) fail("Quantity must be greater than 0");
+    if (!(r3(ln.quantity) > 0)) fail("Quantity must be greater than 0");
     if (!(Number(ln.purchasePrice) >= 0) || !(Number(ln.sellingPrice) > 0)) fail(`${work.pName(ln.productId)}: enter the prices`);
   });
 };
@@ -252,8 +302,11 @@ const checkMethod = async (tx, id) => {
 const createStock = async (work, payload) => {
   const { tx, ctx } = work;
   const { supplierId, supplierRefNo, date, vatPercent = 0, remark, payment } = payload;
-  if (!(payload.lines || []).length) fail("Add at least one product line");
-  const lines = await toProductUnits(work, payload.lines);
+  const given = (Array.isArray(payload.lines) ? payload.lines : []).filter(Boolean);
+  if (!given.length) fail("Add at least one product line");
+  checkVat(vatPercent);
+  const day = pastDay(date);
+  const lines = await toProductUnits(work, given);
   const refNo = supplierRefNo ? String(supplierRefNo).trim() : null;
   if (refNo && (await tx.stock.findFirst({ where: { ...work.where, supplierRefNo: refNo }, select: { id: true } }))) {
     fail(`Invoice no "${refNo}" already exists`);
@@ -265,8 +318,7 @@ const createStock = async (work, payload) => {
   if (payment && payment.amount > 0) {
     await checkMethod(tx, payment.paymentMethodId);
     // more than the entry is worth would silently become an advance: pay that on Supplier Payments instead
-    const sub = r2(lines.reduce((a, l) => a + r3(l.quantity) * r6(l.purchasePrice), 0));
-    const total = r2(sub + (sub * (Number(vatPercent) || 0)) / 100);
+    const total = linesTotal(lines, vatPercent);
     if (r2(payment.amount) > total + 0.005) fail(`Payment is more than the total (${total})`);
   }
 
@@ -277,7 +329,7 @@ const createStock = async (work, payload) => {
       supplierRefNo: refNo,
       supplierId: supplierId || null,
       vatPercent: Number(vatPercent) || 0,
-      date: toDate(date || today()),
+      date: toDate(day),
       remark: remark || "",
       createdById: ctx.userId,
     },
@@ -365,9 +417,17 @@ const updateStock = async (work, stockId, payload) => {
   const { tx, ctx } = work;
   const stock = await tx.stock.findFirst({ where: { ...work.where, id: stockId } });
   if (!stock) fail("Stock entry not found");
-  const { supplierId, supplierRefNo, date, vatPercent = 0, remark, payment } = payload;
-  if (!(payload.lines || []).length) fail("Add at least one product line");
-  const lines = await toProductUnits(work, payload.lines);
+  const { supplierId, supplierRefNo, date, vatPercent = 0, remark, payment, updatedAt } = payload;
+  // the page was opened before somebody else changed this entry: saving it would undo their change
+  if (updatedAt && new Date(updatedAt).getTime() !== new Date(stock.updatedAt).getTime()) {
+    throw apiError.conflict("This entry was changed since you opened it. Open it again and make your change.");
+  }
+  const given = (Array.isArray(payload.lines) ? payload.lines : []).filter(Boolean);
+  if (!given.length) fail("Add at least one product line");
+  checkVat(vatPercent);
+  const day = date ? pastDay(date) : stock.date;
+  // the entry's own lots first: a new line may move the old price's stock (option A) and must see them as edited
+  const lines = (await toProductUnits(work, given)).sort((a, b) => !!b.lotId - !!a.lotId);
   const refNo = supplierRefNo ? String(supplierRefNo).trim() : null;
   if (refNo && (await tx.stock.findFirst({ where: { ...work.where, supplierRefNo: refNo, id: { not: stockId } }, select: { id: true } }))) {
     fail(`Invoice no "${refNo}" already exists`);
@@ -416,8 +476,7 @@ const updateStock = async (work, stockId, payload) => {
   const newPay = payment ? r2(Math.max(0, Number(payment.amount) || 0)) : ownPay.amount;
   if (payment && newPay > 0) await checkMethod(tx, payment.paymentMethodId);
   // the new total can't drop below what is paid / returned
-  const newSub = r2(lines.reduce((a, l) => a + r3(l.quantity) * r6(l.purchasePrice), 0));
-  const newTotal = r2(newSub + (newSub * (Number(vatPercent) || 0)) / 100);
+  const newTotal = linesTotal(lines, vatPercent);
   const otherPaid = r2(before.paid - ownPay.amount + before.returned); // Supplier Payments against this entry + returns
   if (otherPaid > newTotal + 0.005) fail(`The new total ${newTotal} is less than what is already paid and returned (${otherPaid})`);
   if (otherPaid + newPay > newTotal + 0.005) fail(`Payment is more than the total (${r2(newTotal - otherPaid)})`);
@@ -430,19 +489,24 @@ const updateStock = async (work, stockId, payload) => {
       supplierId: supplierId || null,
       supplierRefNo: refNo,
       vatPercent: Number(vatPercent) || 0,
-      date: toDate(date || stock.date),
+      date: toDate(day),
       remark: remark || "",
       updatedById: ctx.userId,
     },
   });
 
+  // stock of a lot that moved to a discount / new price is the same goods: it follows the lot's expiry date
+  const splitsOf = (lot) => entry.filter((l) => l.sourceStockDetailsId === lot.id).flatMap((l) => [l, ...splitsOf(l)]);
   for (const ln of lines) {
     const expiryDate = ln.expiryDate ? dayjs(ln.expiryDate).format("YYYY-MM-DD") : null;
     if (ln.lotId) {
       const lot = work.lot(ln.lotId);
       if (used.has(lot.id)) {
         lot.quantity = r3(ln.quantity - splitOutQty(lot, entry));
-        lot.expiryDate = expiryDate;
+        [lot, ...splitsOf(lot)].forEach((l) => {
+          l.expiryDate = expiryDate;
+          l.date = updated.date;
+        });
         Object.assign(lot, entryFields(ln));
       } else {
         const sku = await work.findOrCreateSku(ln.productId, ln.sellingPrice);
@@ -478,6 +542,13 @@ const updateStock = async (work, stockId, payload) => {
 
   // keep the entry's payments with the entry's supplier
   await tx.supplierPayment.updateMany({ where: { ...work.where, stockId }, data: { supplierId: updated.supplierId } });
+  // and what was sent back from it to that supplier
+  if ((stock.supplierId || null) !== (updated.supplierId || null) && entry.length) {
+    await tx.stockAdjustment.updateMany({
+      where: { ...work.where, adjustmentType: "supplier_return", supplierId: stock.supplierId || null, stockDetailsId: { in: entry.map((l) => l.id) } },
+      data: { supplierId: updated.supplierId },
+    });
+  }
   // the entry's own payment: changed in place (one row), not added as another payment
   const changed = payment && (newPay !== ownPay.amount || ownPay.rows.length > 1 || (newPay > 0 && ownPay.paymentMethodId !== payment.paymentMethodId));
   if (changed) {
@@ -522,6 +593,15 @@ const deleteStock = async (work, stockId) => {
   if (check.blockers.length) fail(`${stockDeleteBlockReason(check)}. Use Return to supplier or an adjustment instead.`);
 
   const lotIds = lots.map((l) => l.id);
+  // IMEI units taken out by the adjustments that go: this entry's own go with it, another entry's are in stock again;
+  // units found in a count on these lots go too
+  const refs = [...new Set(check.cascade.adjustments.map((a) => a.refNo).filter(Boolean))];
+  if (refs.length) {
+    const gone = ["damaged", "lost", "supplier_returned"];
+    await tx.serialNumber.deleteMany({ where: { ...work.where, stockId, adjustmentRef: { in: refs }, status: { in: gone } } });
+    await backInStock(tx, { ...work.where, adjustmentRef: { in: refs }, status: { in: gone } });
+    await tx.serialNumber.deleteMany({ where: { ...work.where, stockId: null, adjustmentRef: { in: refs }, status: "in_stock" } });
+  }
   if (lotIds.length) await tx.stockAdjustment.deleteMany({ where: { ...work.where, stockDetailsId: { in: lotIds } } });
   lots.forEach((l) => work.deleteLot(l.id));
 
@@ -554,6 +634,8 @@ const deleteStock = async (work, stockId) => {
 };
 
 module.exports = {
+  lineValue,
+  returnValue,
   splitOutQty,
   lotMinQty,
   stockTotalsFrom,

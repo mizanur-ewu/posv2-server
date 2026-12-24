@@ -5,7 +5,7 @@ const { prisma } = require("../../config/db");
 const apiError = require("../../utils/apiError");
 const { r2, toDate, normEmail } = require("../../utils/helperFunction");
 const { getPlatformSettings, clearSettingsCache, billingOf, audit, loginTaken } = require("../../utils/platform");
-const { safePlatformUser } = require("../auth.controller");
+const { safePlatformUser, signPlatformToken } = require("../auth.controller");
 
 /* ---------------- session ---------------- */
 /** The signed-in platform person and the platform settings – the admin console shell. */
@@ -25,7 +25,8 @@ exports.changeMyPassword = async (req, res, next) => {
     const pu = await prisma.platformUser.findUnique({ where: { id: req.platformUser.id } });
     if (!(await bcrypt.compare(String(currentPassword || ""), pu.password))) throw apiError.badRequest("Current password is wrong");
     await prisma.platformUser.update({ where: { id: pu.id }, data: { password: await bcrypt.hash(String(newPassword), 10), passwordChangedAt: dayjs().toISOString() } });
-    return res.status(200).json({ status: "success", message: "Password changed successfully", data: null });
+    // sessions from before the change end; this one goes on with a new token
+    return res.status(200).json({ status: "success", message: "Password changed successfully", data: { accessToken: signPlatformToken(pu) } });
   } catch (error) {
     next(error);
   }
@@ -249,7 +250,11 @@ exports.updateSettings = async (req, res, next) => {
     const b = req.body;
     const brandName = String(b.brandName || "").trim();
     if (!brandName) throw apiError.badRequest("Enter the app name");
-    const int = (v, min, max, d) => Math.min(max, Math.max(min, parseInt(v, 10) || d));
+    // 0 is a choice (no grace days); only an empty or wrong value gets the default
+    const int = (v, min, max, d) => {
+      const x = parseInt(v, 10);
+      return Math.min(max, Math.max(min, Number.isNaN(x) ? d : x));
+    };
     if (b.signupPlanId && !(await prisma.plan.findUnique({ where: { id: b.signupPlanId } }))) throw apiError.badRequest("Select a plan");
     const data = {
       brandName,

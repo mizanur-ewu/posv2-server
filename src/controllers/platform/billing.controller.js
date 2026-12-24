@@ -4,6 +4,7 @@ const { prisma } = require("../../config/db");
 const apiError = require("../../utils/apiError");
 const { r2, toDate } = require("../../utils/helperFunction");
 const { audit } = require("../../utils/platform");
+const { storeTransaction } = require("../../utils/storeTransaction");
 
 /* ---------------- plans ---------------- */
 const planFields = (b) => {
@@ -112,10 +113,10 @@ exports.listPayments = async (req, res, next) => {
 exports.recordPayment = async (req, res, next) => {
   try {
     const b = req.body;
-    const store = await prisma.store.findUnique({ where: { id: b.storeId || "" } });
+    let store = await prisma.store.findUnique({ where: { id: b.storeId || "" } });
     if (!store) throw apiError.badRequest("Select the shop");
     const amount = r2(b.amount);
-    if (!(amount >= 0)) throw apiError.badRequest("Enter the amount");
+    if (b.amount === "" || b.amount == null || !Number.isFinite(Number(b.amount)) || !(amount >= 0)) throw apiError.badRequest("Enter the amount");
     const months = parseInt(b.months, 10);
     if (!(months >= 1 && months <= 60)) throw apiError.badRequest("Months must be between 1 and 60");
     if (!String(b.method || "").trim()) throw apiError.badRequest("Select how they paid");
@@ -127,10 +128,13 @@ exports.recordPayment = async (req, res, next) => {
     } else if (store.planId) plan = await prisma.plan.findUnique({ where: { id: store.planId } });
 
     const today = dayjs().startOf("day");
-    const from = store.paidUntil && dayjs(store.paidUntil).isAfter(today.subtract(1, "day")) ? dayjs(store.paidUntil).add(1, "day") : today;
-    const to = from.add(months, "month").subtract(1, "day");
+    let to;
 
-    const payment = await prisma.$transaction(async (tx) => {
+    // read again under the shop's lock: two payments at once each add their own months
+    const payment = await storeTransaction(`billing:${store.id}`, async (tx) => {
+      store = await tx.store.findUnique({ where: { id: store.id } });
+      const from = store.paidUntil && dayjs(store.paidUntil).isAfter(today.subtract(1, "day")) ? dayjs(store.paidUntil).add(1, "day") : today;
+      to = from.add(months, "month").subtract(1, "day");
       const p = await tx.subscriptionPayment.create({
         data: {
           storeId: store.id,

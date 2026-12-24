@@ -2,7 +2,7 @@ const dayjs = require("dayjs");
 const { prisma } = require("../../config/db");
 const { logger } = require("../../utils/logger");
 const { r2, toDate } = require("../../utils/helperFunction");
-const { queueSms, shopSmsSettings, fill } = require("../sms/sms");
+const { queueSms, smsParts, shopSmsSettings, fill } = require("../sms/sms");
 const S = require("./schedule");
 
 /**
@@ -74,7 +74,7 @@ const messageFor = (store, key, { customer, plan, summary, row, amount }) => {
   return fill(text(key), vars).replace(/ {2,}/g, " ").trim();
 };
 
-const STORE_SELECT = { id: true, name: true, status: true, smsSettings: true, installmentSettings: true, useInstallment: true };
+const STORE_SELECT = { id: true, name: true, status: true, smsSettings: true, installmentSettings: true, useInstallment: true, smsBalance: true };
 
 /** Thank-you after an installment payment (if the shop keeps it on). Never throws. */
 const sendPaymentSms = async (storeId, { plan, view, amount, createdById }) => {
@@ -158,6 +158,7 @@ const sendInstallmentReminders = async (now = dayjs()) => {
         (await prisma.customer.findMany({ where: { id: { in: [...new Set(plans.map((p) => p.customerId))] } }, select: { id: true, name: true, phone: true } })).map((c) => [c.id, c]),
       );
       let noBalance = 0;
+      let balance = store.smsBalance;
       for (const plan of plans) {
         if (plan.reminders.some((x) => String(x.sentOn).slice(0, 10) === day)) continue; // one a day
         const inv = invoices.get(plan.salesInvoiceId);
@@ -173,13 +174,22 @@ const sendInstallmentReminders = async (now = dayjs()) => {
         const rowSummary = late ? summary : { ...summary, nowDue: r2(summary.arrears + pick.row.remaining) };
         // after the date: everything behind, since the oldest open installment
         const message = messageFor(store, late ? "inst_overdue" : "inst_reminder", { customer, plan, summary: rowSummary, row: late ? undefined : pick.row });
+        // without SMS left nothing is claimed, so it goes later today once the shop has bought SMS
+        const { parts } = smsParts(message);
+        if (customer?.phone && balance < parts) {
+          noBalance += 1;
+          out.skipped += 1;
+          continue;
+        }
         try {
           // claim it first: a second server process (or a run that overlaps) can't send it again
           const claim = await prisma.installmentReminder.create({ data: { planId: plan.id, scheduleId: pick.row.id, kind: pick.kind, sentOn: toDate(day), status: "queued", storeId: store.id } });
           const log = await queueSms({ storeId: store.id, to: customer?.phone, message, type: late ? "installment_overdue" : "installment_reminder" });
           await prisma.installmentReminder.update({ where: { id: claim.id }, data: { smsLogId: log.id, status: log.status } });
-          if (log.status === "queued") out.queued += 1;
-          else {
+          if (log.status === "queued") {
+            out.queued += 1;
+            balance -= parts;
+          } else {
             out.skipped += 1;
             if (log.error === "No SMS balance") noBalance += 1;
           }

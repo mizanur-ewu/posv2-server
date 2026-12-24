@@ -1,4 +1,5 @@
 const dayjs = require("dayjs");
+const apiError = require("./apiError");
 
 /** Round to 2 decimals (money). */
 const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
@@ -18,6 +19,19 @@ const today = () => dayjs().format("YYYY-MM-DD");
 /** Value for a @db.Date column: the business date at UTC midnight (null stays null). */
 const toDate = (d) => (d ? new Date(`${ymd(d)}T00:00:00.000Z`) : null);
 
+/**
+ * The date the user gave for something that already happened (a payment, purchase, expense …) as "YYYY-MM-DD";
+ * empty = today. It must be a real date, not after today and not before `min` (e.g. the sale it pays).
+ */
+const pastDay = (d, { min = null, minText = "" } = {}) => {
+  if (d === undefined || d === null || d === "") return today();
+  const x = dayjs(d);
+  if (!x.isValid() || x.year() < 2000) throw apiError.badRequest("Select a valid date");
+  if (x.isAfter(dayjs(), "day")) throw apiError.badRequest("The date can't be in the future");
+  if (min && !dayjs(min).isAfter(dayjs(), "day") && x.isBefore(dayjs(min), "day")) throw apiError.badRequest(minText || "The date is too early");
+  return ymd(x);
+};
+
 /** Value for a DateTime column (defaults to now). */
 const toDateTime = (d) => (d ? dayjs(d).toDate() : new Date());
 
@@ -26,9 +40,12 @@ const inRange = (d, [from, to]) =>
   !dayjs(d).isBefore(dayjs(from).startOf("day")) &&
   !dayjs(d).isAfter(dayjs(to).endOf("day"));
 
-/** Phone numbers compare by digits only; +880 / 880 prefixes match the local 01… form. */
+/** Bangla digits (০১৭…, typed on a Bangla keyboard) as 0-9. */
+const enDigits = (v) => String(v ?? "").replace(/[০-৯]/g, (c) => c.charCodeAt(0) - 0x09e6);
+
+/** Phone numbers compare by digits only; +880 / 880 / 00880 prefixes match the local 01… form. */
 const normPhone = (p) => {
-  const d = String(p || "").replace(/\D/g, "");
+  const d = enDigits(p).replace(/\D/g, "").replace(/^00(?=880)/, "");
   return d.length === 13 && d.startsWith("880") ? d.slice(2) : d;
 };
 
@@ -37,7 +54,7 @@ const normPhone = (p) => {
  * +880 / 880 in front, spaces and dashes are fine.
  */
 const bdMobile = (p) => {
-  let d = String(p || "").replace(/[\s-]/g, "");
+  let d = enDigits(p).replace(/[\s-]/g, "").replace(/^00880/, "+880");
   if (d.startsWith("+880")) d = d.slice(3);
   else if (/^8801\d{9}$/.test(d)) d = d.slice(2);
   return /^01[3-9]\d{8}$/.test(d) ? d : null;
@@ -73,6 +90,8 @@ const listParam = (v) => {
 const boolParam = (v) => v === true || v === "true" || v === "1";
 
 module.exports = {
+  pastDay,
+  enDigits,
   r2,
   r3,
   r6,

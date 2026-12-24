@@ -12,6 +12,8 @@ const { signShopToken } = require("../auth.controller");
 const { isShopType, cleanText, typeOptions } = require("../../utils/shopTypes");
 const { defaultRoles } = require("../../utils/permissions");
 const { ownerRows, ownerLoginRow } = require("../../utils/owners");
+const { wipeBusinessData } = require("../../utils/shopData");
+const { removeStoreDocs } = require("../../services/installment/docs");
 
 const STORE_INCLUDE = { company: { select: { name: true } }, plan: { select: { id: true, name: true, priceMonthly: true, priceYearly: true, maxUsers: true, modules: true } } };
 
@@ -379,18 +381,11 @@ exports.updateShopUser = async (req, res, next) => {
   }
 };
 
-/** The business data of a shop, children first (some links are RESTRICT). Users, roles and billing are not in it. */
-const BUSINESS_MODELS = [
-  "salesReturnDetails", "salesReturn", "customerPayment", "invoiceDetails", "salesInvoice", "salesOrderDetails", "salesOrder",
-  "issueExpense", "productIssueDetails", "productIssue", "stockAdjustment", "discount", "supplierPayment", "stockDetails",
-  "stockSummary", "stock", "product", "unit", "subCategory", "category", "brand", "supplier", "expense", "expenseCategory", "staffDue",
-  "customer", "route", "area", "notification", "counter", "serialNumber", "warrantyClaim", "cashClosing", "smsLog", "employee",
-];
-
 /** Everything a shop owns: its business data, then its logins, roles and subscription payments. */
 const deleteShopData = async (tx, storeId) => {
   const where = { storeId };
-  for (const m of [...BUSINESS_MODELS, "user", "role", "subscriptionPayment"]) await tx[m].deleteMany({ where });
+  await wipeBusinessData(tx, storeId);
+  for (const m of ["smsLog", "employee", "user", "role", "subscriptionPayment"]) await tx[m].deleteMany({ where });
 };
 
 /**
@@ -439,6 +434,7 @@ exports.deleteShop = async (req, res, next) => {
       { timeout: 120000, maxWait: 20000 },
     );
     await removeStoreUploads(store.id); // its product photos, logo and user photos
+    await removeStoreDocs(store.id); // customers' identity pictures (installments)
     await audit(req.platformUser, "shop.delete", { store });
     logger.info(`Shop ${store.code} deleted by platform user ${req.platformUser.id}`);
     return res.status(200).json({ status: "success", message: `${store.name} and all its data were deleted`, data: null });
@@ -469,7 +465,8 @@ exports.resetShopData = async (req, res, next) => {
     await prisma.$transaction(
       async (tx) => {
         const where = { storeId: store.id };
-        for (const m of BUSINESS_MODELS) await tx[m].deleteMany({ where });
+        await wipeBusinessData(tx, store.id);
+        for (const m of ["smsLog", "employee"]) await tx[m].deleteMany({ where });
         const others = await tx.user.findMany({ where: { ...where, id: { not: owner.id } }, select: { id: true, photo: true } });
         goneUserPhotos.push(...others.map((u) => u.photo).filter(Boolean));
         if (others.length) {
@@ -490,6 +487,7 @@ exports.resetShopData = async (req, res, next) => {
     // product photos go with the products, and the photos of the users that were removed; logo and owner stay
     await removeStoreUploads(store.id, ["products"]);
     await removeUploads(goneUserPhotos);
+    await removeStoreDocs(store.id); // customers' identity pictures (installments)
     await audit(req.platformUser, "shop.reset", { store, detail: `kept owner ${owner.name}` });
     logger.info(`Shop ${store.code} data wiped by platform user ${req.platformUser.id}`);
     return res.status(200).json({ status: "success", message: `${store.name}: data deleted. ${owner.name} can sign in and set the shop up again.`, data: null });

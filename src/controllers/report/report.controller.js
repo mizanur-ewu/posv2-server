@@ -5,6 +5,7 @@ const apiError = require("../../utils/apiError");
 const { r2, r3, ctxOf, toDate } = require("../../utils/helperFunction");
 const { ensureDiscountsSwept, lotAvailable } = require("../../utils/stock/stockWork");
 const { loadLookups, skuViews, invoiceViews, issueViews, ISSUE_INCLUDE, lineRevenues } = require("../../utils/viewHelper");
+const { salesWithLines } = require("../../utils/salesRows");
 
 /** ?from=YYYY-MM-DD&to=YYYY-MM-DD → { from, to } as Date bounds (defaults: last 30 days). */
 const rangeOf = (req) => {
@@ -23,23 +24,20 @@ const rangeOf = (req) => {
 exports.getSalesReport = async (req, res, next) => {
   try {
     const r = rangeOf(req);
-    const where = { storeId: req.storeId, soldDate: { gte: r.gte, lte: r.lte } };
-    if (req.query.channel) where.channel = req.query.channel;
-    const [L, invoices] = await Promise.all([
-      loadLookups(prisma, req.storeId),
-      prisma.salesInvoice.findMany({ where, include: { details: true }, orderBy: { soldDate: "desc" } }),
-    ]);
-    const invs = await invoiceViews(prisma, L, invoices);
+    const [L, invoices] = await Promise.all([loadLookups(prisma, req.storeId), salesWithLines(req.storeId, r, { channel: req.query.channel })]);
+    // the lines are only needed to work out cost and profit: a year of them is 45 MB, so they are not sent
+    const invs = (await invoiceViews(prisma, L, invoices)).map(({ details, ...i }) => i);
     const days = {};
     invs.forEach((i) => {
       const k = dayjs(i.soldDate).format("YYYY-MM-DD");
-      days[k] ||= { date: k, invoices: 0, gross: 0, discount: 0, roundOff: 0, vat: 0, net: 0, returned: 0, netAfterReturn: 0, paid: 0, due: 0, profit: 0 };
+      days[k] ||= { date: k, invoices: 0, gross: 0, discount: 0, roundOff: 0, extraCharge: 0, vat: 0, net: 0, returned: 0, netAfterReturn: 0, paid: 0, due: 0, profit: 0 };
       const d = days[k];
       d.invoices += 1;
       d.gross = r2(d.gross + i.subtotal);
       // discounts given; the paisa a POS bill drops to whole taka are shown apart (roundOff), not as a discount
       d.discount = r2(d.discount + i.totalDiscount - (i.roundOff || 0));
       d.roundOff = r2(d.roundOff + (i.roundOff || 0));
+      d.extraCharge = r2(d.extraCharge + (i.extraCharge || 0)); // installment charge and late fees, on top of the goods
       d.vat = r2(d.vat + i.vatAmount);
       d.net = r2(d.net + i.totalAmount); // billed
       d.returned = r2(d.returned + i.returnedAmount);
@@ -74,7 +72,7 @@ exports.getProfitReport = async (req, res, next) => {
     const r = rangeOf(req);
     const [L, invoices] = await Promise.all([
       loadLookups(prisma, req.storeId),
-      prisma.salesInvoice.findMany({ where: { storeId: req.storeId, soldDate: { gte: r.gte, lte: r.lte } }, include: { details: true } }),
+      salesWithLines(req.storeId, r),
     ]);
     const m = {};
     invoices.forEach((i) => {
@@ -108,7 +106,11 @@ exports.getEmployeeReport = async (req, res, next) => {
     const [employees, issues, invoices, orders, shortages] = await Promise.all([
       prisma.employee.findMany({ where, orderBy: { createdAt: "asc" } }),
       // cancelled sales outs and orders never happened: they are not counted for the employee
-      prisma.productIssue.findMany({ where: { ...where, status: { not: "cancelled" }, date: { gte: r.dateFrom, lte: r.dateTo } }, select: { employeeId: true, cashShortExcess: true } }),
+      // a trip counts on the day its sales return was made (its sales and cash are of that day); one still out, on the day it left
+      prisma.productIssue.findMany({
+        where: { ...where, OR: [{ status: "settled", settledAt: { gte: r.gte, lte: r.lte } }, { status: "open", date: { gte: r.dateFrom, lte: r.dateTo } }] },
+        select: { employeeId: true, cashShortExcess: true },
+      }),
       prisma.salesInvoice.findMany({
         where: { ...where, soldDate: { gte: r.gte, lte: r.lte }, OR: [{ srId: { not: null } }, { deliveryManId: { not: null } }] },
         select: { srId: true, deliveryManId: true, totalAmount: true, returnedAmount: true, totalPaid: true, refundedAmount: true },
@@ -141,16 +143,16 @@ exports.getEmployeeReport = async (req, res, next) => {
   }
 };
 
-/** Settled sales outs in the range. */
+/** Sales outs settled in the range (by the day of the sales return, as the dashboard counts them). */
 exports.getSettlementReport = async (req, res, next) => {
   try {
     const r = rangeOf(req);
     const [L, issues] = await Promise.all([
       loadLookups(prisma, req.storeId),
       prisma.productIssue.findMany({
-        where: { storeId: req.storeId, status: "settled", date: { gte: r.dateFrom, lte: r.dateTo } },
+        where: { storeId: req.storeId, status: "settled", settledAt: { gte: r.gte, lte: r.lte } },
         include: ISSUE_INCLUDE,
-        orderBy: [{ date: "desc" }, { issueNo: "desc" }],
+        orderBy: [{ settledAt: "desc" }, { issueNo: "desc" }],
       }),
     ]);
     return res.status(200).json({ status: "success", data: await issueViews(prisma, L, issues) });
@@ -163,19 +165,20 @@ exports.getSettlementReport = async (req, res, next) => {
 /** Lots expiring within ?days= (default 30), including stock out with SR / delivery men. */
 exports.getExpiryReport = async (req, res, next) => {
   try {
-    const days = Number(req.query.days ?? 30);
+    const days = Math.min(3650, Math.max(0, Number(req.query.days ?? 30) || 0));
+    const day0 = dayjs().startOf("day");
     const L = await loadLookups(prisma, req.storeId);
     const lots = await prisma.stockDetails.findMany({
-      where: { storeId: req.storeId, expiryDate: { not: null, lte: toDate(dayjs().add(days + 1, "day")) } },
+      where: { storeId: req.storeId, expiryDate: { not: null, lte: toDate(day0.add(days, "day")) } },
     });
     const data = lots
-      .filter((l) => lotAvailable(l) + l.issuedQuantity > 0 && dayjs(l.expiryDate).diff(dayjs(), "day") <= days)
+      .filter((l) => lotAvailable(l) + l.issuedQuantity > 0)
       .map((l) => ({
         ...l,
         available: lotAvailable(l),
         ...L.pInfo(l.productId),
         sku: L.skuCode(l.stockSummaryId),
-        days: dayjs(l.expiryDate).diff(dayjs().startOf("day"), "day"),
+        days: dayjs(l.expiryDate).diff(day0, "day"),
         valueCost: r2(lotAvailable(l) * l.purchasePrice),
       }))
       .sort((a, b) => a.days - b.days);
@@ -193,9 +196,14 @@ exports.getDueReport = async (req, res, next) => {
       prisma.customer.findMany({ where: { storeId: req.storeId } }),
       prisma.salesInvoice.findMany({ where: { storeId: req.storeId, totalDue: { gt: 0 }, soldToId: { not: null } }, select: { soldToId: true, totalDue: true, soldDate: true } }),
     ]);
+    const invsOf = new Map();
+    invoices.forEach((i) => {
+      if (!invsOf.has(i.soldToId)) invsOf.set(i.soldToId, []);
+      invsOf.get(i.soldToId).push(i);
+    });
     const data = customers
       .map((c) => {
-        const invs = invoices.filter((i) => i.soldToId === c.id);
+        const invs = invsOf.get(c.id) || [];
         return {
           id: c.id,
           name: c.name,

@@ -30,6 +30,9 @@ const loadSettings = async (tx, storeId) => {
 const history = (tx, plan, action, ctx, note = null, data = {}) =>
   tx.installmentHistory.create({ data: { planId: plan.id, storeId: plan.storeId, action, note, data, createdById: ctx.userId || null } });
 
+/** Late fees of the plan as it runs now (a cancelled plan that was started again begins afresh). */
+const feesOf = (plan) => plan.fees.filter((f) => new Date(f.createdAt) >= new Date(plan.createdAt));
+
 /** The plan's rows and summary as of today. */
 const viewOf = (plan, invoice, settings, day = today()) => {
   const rows = S.deriveRows(plan.schedule, invoice.totalDue, { today: day, graceDays: settings.graceDays });
@@ -82,7 +85,9 @@ const createPlan = async (tx, ctx, invoiceId, input, { action = "create" } = {})
   const inv = await tx.salesInvoice.findFirst({ where: { storeId: ctx.storeId, id: invoiceId }, select: INVOICE_SELECT });
   if (!inv) fail("Invoice not found");
   if (!inv.soldToId) fail("Pick a customer: an installment sale needs a customer with a phone number");
-  if (await tx.installmentPlan.findUnique({ where: { salesInvoiceId: inv.id }, select: { id: true } })) fail("This sale is already on installments");
+  // a cancelled plan makes room for a new one (made with wrong terms, or the customer comes back to it)
+  const old = await tx.installmentPlan.findUnique({ where: { salesInvoiceId: inv.id }, select: { id: true, status: true, planNo: true, customerNid: true, guarantorName: true, guarantorPhone: true, guarantorNid: true, guarantorAddress: true, guarantorRelation: true } });
+  if (old && old.status !== "cancelled") fail("This sale is already on installments");
   const customer = await tx.customer.findFirst({ where: { storeId: ctx.storeId, id: inv.soldToId }, select: { id: true, phone: true } });
   if (!customer) fail("Customer not found");
 
@@ -114,36 +119,39 @@ const createPlan = async (tx, ctx, invoiceId, input, { action = "create" } = {})
       select: INVOICE_SELECT,
     });
   }
-  const plan = await tx.installmentPlan.create({
-    data: {
-      planNo: await nextNo(tx, ctx, "IN"),
-      salesInvoiceId: inv.id,
-      customerId: inv.soldToId,
-      cashPrice,
-      downPayment: down,
-      chargeType: t.chargeType,
-      chargeRate: t.chargeRate,
-      chargeAmount: charge,
-      financed,
-      count: t.count,
-      frequency: t.frequency,
-      firstDueDate: toDate(t.firstDueDate),
-      skipWeekday: t.skipWeekday,
-      customerNid: t.customerNid,
-      guarantorName: t.guarantorName,
-      guarantorPhone: t.guarantorPhone,
-      guarantorNid: t.guarantorNid,
-      guarantorAddress: t.guarantorAddress,
-      guarantorRelation: t.guarantorRelation,
-      note: t.note,
-      createdById: ctx.userId,
-      storeId: ctx.storeId,
-      companyId: ctx.companyId,
-      schedule: { create: schedule.map((x) => ({ no: x.no, dueDate: toDate(x.dueDate), amount: x.amount, storeId: ctx.storeId })) },
-    },
-    include: PLAN_INCLUDE,
-  });
-  await history(tx, plan, action, ctx, null, { cashPrice, down, charge, financed, count: t.count, frequency: t.frequency, firstDueDate: t.firstDueDate });
+  const terms = {
+    customerId: inv.soldToId,
+    cashPrice,
+    downPayment: down,
+    chargeType: t.chargeType,
+    chargeRate: t.chargeRate,
+    chargeAmount: charge,
+    financed,
+    count: t.count,
+    frequency: t.frequency,
+    firstDueDate: toDate(t.firstDueDate),
+    skipWeekday: t.skipWeekday,
+    note: t.note,
+    createdById: ctx.userId,
+  };
+  const people = ["customerNid", "guarantorName", "guarantorPhone", "guarantorNid", "guarantorAddress", "guarantorRelation"];
+  const rows = { create: schedule.map((x) => ({ no: x.no, dueDate: toDate(x.dueDate), amount: x.amount, storeId: ctx.storeId })) };
+  let plan;
+  if (old) {
+    // the same plan starts again: its number, history, pictures and (unless typed again) guarantor stay
+    await tx.installmentSchedule.deleteMany({ where: { planId: old.id } });
+    plan = await tx.installmentPlan.update({
+      where: { id: old.id },
+      data: { ...terms, ...Object.fromEntries(people.map((k) => [k, t[k] || old[k]])), status: "active", closedAt: null, settleDiscount: 0, createdAt: new Date(), schedule: rows },
+      include: PLAN_INCLUDE,
+    });
+  } else {
+    plan = await tx.installmentPlan.create({
+      data: { ...terms, ...Object.fromEntries(people.map((k) => [k, t[k]])), planNo: await nextNo(tx, ctx, "IN"), salesInvoiceId: inv.id, storeId: ctx.storeId, companyId: ctx.companyId, schedule: rows },
+      include: PLAN_INCLUDE,
+    });
+  }
+  await history(tx, plan, action, ctx, null, { cashPrice, down, charge, financed, count: t.count, frequency: t.frequency, firstDueDate: t.firstDueDate, ...(old ? { again: true } : {}) });
   return { plan, invoice, settings, customer };
 };
 
@@ -169,6 +177,21 @@ const addToInvoice = (tx, inv, amount) => {
 };
 
 /**
+ * The late fees that apply now. action "add": they go on the bill, to be paid with this payment (`amount`, when
+ * given, must cover them); "waive": let go; anything else: they stay for next time. → { invoice, feePaid }
+ */
+const lateFees = async (tx, ctx, { plan, invoice, settings, rows, action, amount = null }) => {
+  const fees = S.feesDue(rows, settings, feesOf(plan));
+  if (!fees.length || !["add", "waive"].includes(action)) return { invoice, feePaid: 0 };
+  const total = r2(fees.reduce((a, f) => a + f.amount, 0));
+  const add = action === "add";
+  if (add && amount !== null && amount + 0.001 < total) fail("The amount must cover the late fee, or let the fee go");
+  await tx.installmentFee.createMany({ data: fees.map((f) => ({ planId: plan.id, no: f.no, amount: f.amount, status: add ? "paid" : "waived", createdById: ctx.userId, storeId: ctx.storeId })) });
+  await history(tx, plan, add ? "fee" : "fee_waive", ctx, null, { fees, total });
+  return { invoice: add ? await addToInvoice(tx, invoice, total) : invoice, feePaid: add ? total : 0 };
+};
+
+/**
  * Take an installment payment.
  * body: { amount, paymentMethodId, date, remark, feeAction: "add" | "waive" | null }
  * Late fees that apply (settings) are added to the bill and must be covered by this payment, or waived;
@@ -181,19 +204,9 @@ const collect = async (tx, ctx, planId, body) => {
   const amount = r2(body.amount);
   if (!(amount > 0)) fail("Enter the amount received");
   const rowsBefore = viewOf(plan, invoice, settings).rows;
-  const fees = S.feesDue(rowsBefore, settings, plan.fees);
-  const feeTotal = r2(fees.reduce((a, f) => a + f.amount, 0));
-  let feePaid = 0;
-  if (fees.length && body.feeAction === "add") {
-    if (amount + 0.001 < feeTotal) fail("The amount must cover the late fee, or let the fee go");
-    invoice = await addToInvoice(tx, invoice, feeTotal);
-    await tx.installmentFee.createMany({ data: fees.map((f) => ({ planId: plan.id, no: f.no, amount: f.amount, status: "paid", createdById: ctx.userId, storeId: ctx.storeId })) });
-    await history(tx, plan, "fee", ctx, null, { fees, total: feeTotal });
-    feePaid = feeTotal;
-  } else if (fees.length && body.feeAction === "waive") {
-    await tx.installmentFee.createMany({ data: fees.map((f) => ({ planId: plan.id, no: f.no, amount: f.amount, status: "waived", createdById: ctx.userId, storeId: ctx.storeId })) });
-    await history(tx, plan, "fee_waive", ctx, null, { fees, total: feeTotal });
-  }
+  const late = await lateFees(tx, ctx, { plan, invoice, settings, rows: rowsBefore, action: body.feeAction, amount });
+  const feePaid = late.feePaid;
+  invoice = late.invoice;
   const toInstallments = r2(amount - feePaid);
   if (toInstallments > invoice.totalDue - feePaid + 0.001) fail("The amount is more than what is left on this plan");
   const preview = S.applyPreview(rowsBefore, toInstallments);
@@ -232,6 +245,9 @@ const reschedule = async (tx, ctx, planId, body) => {
   const past = rows.filter((x) => x.remaining > 0 && x.dueDate < day);
   const shortfall = r2(past.reduce((a, x) => a + x.remaining, 0));
   const future = rows.filter((x) => x.remaining > 0 && x.dueDate >= day);
+  const moved = []; // installments that get another date
+  // the plan's day of the month (31), for dates that February cut short
+  const anchorDay = Math.max(...rows.filter((x) => x.remaining > 0).map((x) => dayjs(x.dueDate).date()));
 
   if (mode === "spread" || mode === "extend") {
     if (!(shortfall > 0)) fail("No installment is behind: there is nothing to move");
@@ -247,7 +263,7 @@ const reschedule = async (tx, ctx, planId, body) => {
       });
     } else {
       const lastDate = rows[rows.length - 1].dueDate;
-      let when = S.nextDate(lastDate, plan.frequency, plan.skipWeekday);
+      let when = S.nextDate(lastDate, plan.frequency, plan.skipWeekday, anchorDay);
       if (when < day) when = day;
       creates.push({ no: maxNo + 1, dueDate: when, amount: shortfall });
     }
@@ -257,14 +273,16 @@ const reschedule = async (tx, ctx, planId, body) => {
     rows
       .filter((x) => x.remaining > 0)
       .forEach((x) => {
-        const d = S.dueDates(x.dueDate, periods + 1, plan.frequency, plan.skipWeekday)[periods];
+        const d = S.addPeriods(x.dueDate, periods, plan.frequency, plan.skipWeekday, anchorDay);
         updates.push({ id: byNo.get(x.no).id, dueDate: d });
+        moved.push(byNo.get(x.no).id);
       });
   } else if (mode === "custom") {
     const count = Math.round(Number(body.count));
     if (!(count >= 1 && count <= S.MAX_COUNT)) fail(`Number of installments must be 1 to ${S.MAX_COUNT}`);
     const first = dayjs(body.firstDueDate);
     if (!body.firstDueDate || !first.isValid()) fail("Pick the first installment date");
+    if (first.isBefore(dayjs(day), "day")) fail("The first installment can't be in the past");
     rows.filter((x) => x.remaining > 0).forEach((x) => updates.push({ id: byNo.get(x.no).id, amount: x.paid }));
     let fresh;
     try {
@@ -281,6 +299,12 @@ const reschedule = async (tx, ctx, planId, body) => {
     await tx.installmentSchedule.update({ where: { id: u.id }, data: { ...(u.amount !== undefined ? { amount: u.amount } : {}), ...(u.dueDate ? { dueDate: toDate(u.dueDate) } : {}) } });
   }
   if (creates.length) await tx.installmentSchedule.createMany({ data: creates.map((x) => ({ planId: plan.id, no: x.no, dueDate: toDate(x.dueDate), amount: x.amount, storeId: ctx.storeId })) });
+  // a new date is reminded about again: the reminders already sent were about the old one
+  // (they stay in the plan's SMS list, under a kind of their own)
+  if (moved.length) {
+    const told = await tx.installmentReminder.findMany({ where: { planId: plan.id, scheduleId: { in: moved }, NOT: { kind: { contains: "~" } } }, select: { id: true, kind: true } });
+    for (const x of told) await tx.installmentReminder.update({ where: { id: x.id }, data: { kind: `${x.kind}~${x.id}` } });
+  }
   const fresh = await tx.installmentSchedule.findMany({ where: { planId: plan.id }, orderBy: { no: "asc" } });
   const sumBefore = r2(plan.schedule.reduce((a, x) => a + x.amount, 0));
   const sumAfter = r2(fresh.reduce((a, x) => a + x.amount, 0));
@@ -291,15 +315,18 @@ const reschedule = async (tx, ctx, planId, body) => {
 
 /**
  * Pay everything left now (early settlement). discount (optional) is taken off the bill (totalDiscount) and
- * can be at most what is left. body: { discount, paymentMethodId, date, remark }
+ * can be at most what is left. Late fees that apply are paid too, or waived (feeAction, as in collect).
+ * body: { discount, paymentMethodId, date, remark, feeAction: "add" | "waive" | null }
  */
 const settle = async (tx, ctx, planId, body) => {
   const { settings } = await loadSettings(tx, ctx.storeId);
   let { plan, invoice } = await loadPlan(tx, ctx.storeId, planId);
   activeOnly(plan);
-  const { summary } = viewOf(plan, invoice, settings);
+  const { rows, summary } = viewOf(plan, invoice, settings);
+  if (!(invoice.totalDue > 0)) fail("Nothing is left to pay");
+  const late = await lateFees(tx, ctx, { plan, invoice, settings, rows, action: body.feeAction });
+  invoice = late.invoice;
   const left = r2(invoice.totalDue);
-  if (!(left > 0)) fail("Nothing is left to pay");
   const discount = r2(body.discount || 0);
   if (!(discount >= 0)) fail("Discount can't be negative");
   if (discount > left + 0.001) fail("The discount can't be more than what is left");
@@ -324,7 +351,7 @@ const settle = async (tx, ctx, planId, body) => {
   }
   // the discount is shown on the plan; the schedule keeps its amounts (all of them now count as paid)
   await tx.installmentPlan.update({ where: { id: plan.id }, data: { settleDiscount: r2(plan.settleDiscount + discount), closedAt: new Date() } });
-  await history(tx, plan, "settle", ctx, trim(body.remark, 120), { left, discount, paid: pay, remainingBefore: summary.remaining });
+  await history(tx, plan, "settle", ctx, trim(body.remark, 120), { left, discount, paid: pay, feePaid: late.feePaid, remainingBefore: summary.remaining });
   return { plan, invoice: after, amount: pay, discount, settings };
 };
 
@@ -350,12 +377,15 @@ const planForReturn = async (tx, storeId, invoiceId) => {
   return { plan, invoice };
 };
 
+const paidFees = (fees) => r2(fees.filter((f) => f.status === "paid").reduce((a, f) => a + f.amount, 0));
+
 const afterReturn = async (tx, ctx, before) => {
   if (!before) return null;
   const { plan, invoice } = before;
   const now = await tx.salesInvoice.findUnique({ where: { id: invoice.id }, select: INVOICE_SELECT });
   const lowered = r2(invoice.totalDue - now.totalDue);
-  const allBack = now.returnedAmount >= now.totalAmount - 0.005;
+  // late fees are not given back with the goods (see createReturn)
+  const allBack = now.returnedAmount >= now.totalAmount - paidFees(plan.fees) - 0.005;
   if (lowered > 0) {
     const rows = S.deriveRows(plan.schedule, invoice.totalDue, { today: today() });
     const open = rows.filter((x) => x.remaining > 0);
@@ -375,4 +405,4 @@ const afterReturn = async (tx, ctx, before) => {
   return { plan, lowered, cancelled: allBack };
 };
 
-module.exports = { PLAN_INCLUDE, INVOICE_SELECT, loadSettings, loadPlan, viewOf, createPlan, collect, reschedule, settle, cancel, planForReturn, afterReturn, termsOf, today };
+module.exports = { PLAN_INCLUDE, INVOICE_SELECT, loadSettings, loadPlan, viewOf, feesOf, paidFees, createPlan, collect, reschedule, settle, cancel, planForReturn, afterReturn, termsOf, today };

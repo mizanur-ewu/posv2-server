@@ -104,8 +104,21 @@ const dueDates = (first, count, frequency, skipWeekday = null) => {
   return out;
 };
 
+/**
+ * The date `n` periods after `date`. anchorDay: the plan's day of the month (31): a date cut short by February
+ * (28) goes back to it in the longer months after.
+ */
+const addPeriods = (date, n, frequency, skipWeekday = null, anchorDay = null) => {
+  const next = dueDates(date, n + 1, frequency, skipWeekday)[n];
+  if (frequency !== "monthly" || !anchorDay) return next;
+  const from = dayjs(date);
+  if (from.date() !== from.daysInMonth() || anchorDay <= from.date()) return next;
+  const to = dayjs(next);
+  return to.date(Math.min(anchorDay, to.daysInMonth())).format("YYYY-MM-DD");
+};
+
 /** The date one period after `date` (used to add an installment at the end). */
-const nextDate = (date, frequency, skipWeekday = null) => dueDates(date, 2, frequency, skipWeekday)[1];
+const nextDate = (date, frequency, skipWeekday = null, anchorDay = null) => addPeriods(date, 1, frequency, skipWeekday, anchorDay);
 
 /**
  * Equal installments rounded up to `rounding` taka, the last one smaller.
@@ -119,8 +132,15 @@ const buildSchedule = ({ total, count, frequency, firstDueDate, rounding = 1, sk
   const up = (x, step) => Math.ceil(x / step - 1e-9) * step;
   let per = up(F / n, rounding || 1);
   if (n > 1 && per * (n - 1) >= F) per = up(F / n, 1); // the step is too big for this total: whole taka
-  if (n > 1 && per * (n - 1) >= F) throw new Error("Too many installments for this amount");
   const dates = dueDates(firstDueDate, n, frequency, skipWeekday);
+  if (n > 1 && per * (n - 1) >= F) {
+    // rounding up would use the money before the last one (৳1,000 in 60 days): whole taka, 1 more on the first ones
+    const base = Math.floor(F / n + 1e-9);
+    if (base < 1) throw new Error("Too many installments for this amount");
+    const more = Math.floor(F - base * n + 1e-9);
+    const before = base * (n - 1) + Math.min(more, n - 1);
+    return dates.map((dueDate, i) => ({ no: startNo + i, dueDate, amount: i === n - 1 ? r2(F - before) : base + (i < more ? 1 : 0) }));
+  }
   return dates.map((dueDate, i) => ({ no: startNo + i, dueDate, amount: i === n - 1 ? r2(F - per * (n - 1)) : per }));
 };
 
@@ -235,6 +255,7 @@ module.exports = {
   normSettings,
   chargeOf,
   dueDates,
+  addPeriods,
   nextDate,
   buildSchedule,
   deriveRows,

@@ -147,12 +147,14 @@ const numberMaps = async (client, { issueIds = [], orderIds = [] }) => {
 const warrantyLocks = async (client, storeId) => {
   if (!storeId) return new Map();
   const [units, claims] = await Promise.all([
-    client.serialNumber.findMany({ where: { storeId, invoiceId: { not: null }, OR: [{ replacedFromId: { not: null } }, { replacedById: { not: null } }] }, select: { invoiceId: true, serial: true } }),
+    client.serialNumber.findMany({ where: { storeId, invoiceId: { not: null }, OR: [{ replacedFromId: { not: null } }, { replacedById: { not: null } }] }, select: { id: true, invoiceId: true, serial: true, replacedFromId: true, replacedById: true } }),
     client.warrantyClaim.findMany({ where: { storeId, invoiceId: { not: null }, status: { in: ["received", "at_service", "ready", "replaced"] } }, select: { invoiceId: true, serial: true, claimNo: true } }),
   ]);
   const map = new Map();
   claims.forEach((c) => map.set(c.invoiceId, `IMEI ${c.serial} has warranty claim ${c.claimNo}`));
-  units.forEach((u) => map.set(u.invoiceId, `IMEI ${u.serial} was replaced under warranty`));
+  // a replacement unit sold again later (it came back good) doesn't hold that later sale: see warrantyLock
+  const saleOf = new Map(units.map((u) => [u.id, u.invoiceId]));
+  units.forEach((u) => (u.replacedById || saleOf.get(u.replacedFromId) === u.invoiceId) && map.set(u.invoiceId, `IMEI ${u.serial} was replaced under warranty`));
   return map;
 };
 
@@ -478,14 +480,21 @@ const lineRevenues = (inv) => {
   const billDisc = inv.totalDiscount - (Number(inv.extraCharge) || 0) - details.reduce((a, d) => a + d.discountAmount, 0);
   const lineSum = details.reduce((a, d) => a + d.total, 0) || 1;
   // whole paisa per line, so totals made from them (per product, category …) add up exactly
-  const revs = details.map((d) => (d.salesQuantity ? r2((d.total - (billDisc * d.total) / lineSum) * ((d.salesQuantity - d.returnedQuantity) / d.salesQuantity)) : 0));
+  let revs = details.map((d) => (d.salesQuantity ? r2((d.total - (billDisc * d.total) / lineSum) * ((d.salesQuantity - d.returnedQuantity) / d.salesQuantity)) : 0));
   const exVat = inv.totalAmount > 0 ? (inv.totalAmount - inv.vatAmount) / inv.totalAmount : 1;
   const target = r2((inv.totalAmount - inv.returnedAmount) * exVat);
-  const diff = r2(target - r2(revs.reduce((a, x) => a + x, 0)));
-  if (diff && Math.abs(diff) < 1) {
+  const sumOf = () => r2(revs.reduce((a, x) => a + x, 0));
+  // goods returned before an installment charge or late fee was added: the lines left carry all of it
+  if (Math.abs(target - sumOf()) >= 1 && sumOf() > 0) {
+    const k = target / sumOf();
+    revs = revs.map((x) => r2(x * k));
+  }
+  const diff = r2(target - sumOf());
+  if (diff && details.length) {
     let big = -1;
     revs.forEach((x, i) => { if (details[i].salesQuantity - details[i].returnedQuantity > 0 && (big < 0 || x > revs[big])) big = i; });
-    if (big >= 0) revs[big] = r2(revs[big] + diff);
+    if (big < 0) big = 0; // everything came back, a late fee paid stays income
+    revs[big] = r2(revs[big] + diff);
   }
   return revs;
 };

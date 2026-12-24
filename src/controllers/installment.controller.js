@@ -170,9 +170,10 @@ exports.getToday = async (req, res, next) => {
       if (x.summary.nowDue > 0) {
         const oldest = x.rows.find((r) => r.remaining > 0);
         due.push({ ...base, dueDate: oldest?.dueDate, todayAmount: r2(x.rows.filter((r) => r.dueDate === day).reduce((a, r) => a + r.remaining, 0)) });
-      } else if (x.summary.nextFuture && x.summary.nextFuture.dueDate <= until) {
-        soon.push({ ...base, dueDate: x.summary.nextFuture.dueDate, amount: x.summary.nextFuture.remaining, no: x.summary.nextFuture.no });
       }
+      // every installment of the coming days (a daily plan has several), also of a customer who is behind now
+      const coming = x.rows.filter((r) => r.remaining > 0 && r.dueDate > day && r.dueDate <= until);
+      if (coming.length) soon.push({ ...base, dueDate: coming[0].dueDate, amount: r2(coming.reduce((a, r) => a + r.remaining, 0)), no: coming[0].no, installments: coming.length });
     });
     due.sort((a, b) => b.oldestLate - a.oldestLate || String(a.dueDate).localeCompare(String(b.dueDate)));
     soon.sort((a, b) => String(a.dueDate).localeCompare(String(b.dueDate)));
@@ -215,7 +216,7 @@ const planDetail = async (storeId, id) => {
     lookups(storeId),
   ]);
   const { rows, summary } = I.viewOf(plan, invoice, settings);
-  const fees = S.feesDue(rows, settings, plan.fees);
+  const fees = S.feesDue(rows, settings, I.feesOf(plan));
   const logs = plan.reminders.length
     ? new Map((await prisma.smsLog.findMany({ where: { id: { in: plan.reminders.map((r) => r.smsLogId).filter(Boolean) } }, select: { id: true, status: true, message: true, error: true } })).map((l) => [l.id, l]))
     : new Map();
@@ -229,7 +230,7 @@ const planDetail = async (storeId, id) => {
     summary,
     feesDue: fees,
     feeTotal: r2(fees.reduce((a, f) => a + f.amount, 0)),
-    settings: { graceDays: settings.graceDays, lateFee: settings.lateFee, defaultAfter: settings.defaultAfter, reminder: settings.reminder },
+    settings: { rounding: settings.rounding, graceDays: settings.graceDays, lateFee: settings.lateFee, defaultAfter: settings.defaultAfter, reminder: settings.reminder },
     payments: payments.map((p) => ({ id: p.id, date: p.date, amount: p.amount, method: L.method(p.paymentMethodId), by: L.uName(p.createdById), atSale: !p.dueCollection, remark: p.remark, createdAt: p.createdAt })),
     history: history.map((h) => ({ id: h.id, action: h.action, note: h.note, data: h.data, at: h.createdAt, by: L.uName(h.createdById) })),
     reminders: reminders.map((r) => {
@@ -352,15 +353,20 @@ exports.putDoc = async (req, res, next) => {
     if (!S.DOC_KEYS.includes(key)) throw apiError.badRequest("Unknown picture");
     const plan = await prisma.installmentPlan.findFirst({ where: { storeId: req.storeId, id: req.params.id }, select: { id: true, docs: true } });
     if (!plan) throw apiError.notFound("Installment plan not found");
-    const docs = plan.docs && typeof plan.docs === "object" ? { ...plan.docs } : {};
-    const old = docs[key] || null;
     const img = req.body?.image;
     let name = null;
     if (img) name = await D.saveDoc(req.storeId, D.pictureFromBody(img));
+    let old = null;
     try {
-      if (name) docs[key] = name;
-      else delete docs[key];
-      await prisma.installmentPlan.update({ where: { id: plan.id }, data: { docs } });
+      // read and saved under the store's lock: two pictures saved at once must both stay
+      await storeTransaction(req.storeId, async (tx) => {
+        const now = await tx.installmentPlan.findUnique({ where: { id: plan.id }, select: { docs: true } });
+        const docs = now?.docs && typeof now.docs === "object" ? { ...now.docs } : {};
+        old = docs[key] || null;
+        if (name) docs[key] = name;
+        else delete docs[key];
+        await tx.installmentPlan.update({ where: { id: plan.id }, data: { docs } });
+      });
     } catch (e) {
       if (name) await D.removeDoc(req.storeId, name);
       throw e;
@@ -412,12 +418,16 @@ const rangeOf = (q) => {
   return { from: from.format("YYYY-MM-DD"), to: to.format("YYYY-MM-DD"), gte: from.startOf("day").toDate(), lte: to.endOf("day").toDate() };
 };
 
-/** Installment payments (after the sale) of plan invoices between two dates. */
-const collectionsBetween = async (storeId, invoiceIds, from, to) =>
-  prisma.customerPayment.findMany({
-    where: { storeId, salesInvoiceId: { in: invoiceIds }, dueCollection: true, date: { gte: toDate(from), lte: toDate(to) } },
+/** Installment payments (taken after the plan was made) between two dates. list: plans as loadPlans gives them. */
+const collectionsBetween = async (storeId, list, from, to) => {
+  const madeAt = new Map(list.map((x) => [x.invoice.id, x.plan.createdAt]));
+  const pays = await prisma.customerPayment.findMany({
+    where: { storeId, salesInvoiceId: { in: [...madeAt.keys()] }, dueCollection: true, date: { gte: toDate(from), lte: toDate(to) } },
     orderBy: [{ date: "asc" }, { line: "asc" }],
   });
+  // due paid before an old sale was put on installments was not an installment
+  return pays.filter((p) => p.createdAt >= madeAt.get(p.salesInvoiceId));
+};
 
 const BUCKETS = [
   { key: "1-30", lo: 1, hi: 30 },
@@ -430,12 +440,14 @@ const BUCKETS = [
 const monthly = async (storeId, list, months) => {
   const start = dayjs().subtract(months - 1, "month").startOf("month");
   const end = dayjs().endOf("month");
-  const pays = await collectionsBetween(storeId, list.map((x) => x.invoice.id), start.format("YYYY-MM-DD"), end.format("YYYY-MM-DD"));
+  const pays = await collectionsBetween(storeId, list, start.format("YYYY-MM-DD"), end.format("YYYY-MM-DD"));
   return Array.from({ length: months }, (_, i) => {
     const m = start.add(i, "month");
     const key = m.format("YYYY-MM");
     const expected = r2(list.filter((x) => x.plan.status !== "cancelled").reduce((a, x) => a + x.rows.filter((r) => r.dueDate.startsWith(key)).reduce((b, r) => b + r.amount, 0), 0));
-    const collected = r2(pays.filter((p) => String(p.date).startsWith(key)).reduce((a, p) => a + p.amount, 0));
+    // late fees are paid on top: they are not part of what was expected
+    const fees = list.reduce((a, x) => a + x.plan.fees.filter((f) => f.status === "paid" && dayjs(f.createdAt).format("YYYY-MM") === key).reduce((b, f) => b + f.amount, 0), 0);
+    const collected = Math.max(0, r2(pays.filter((p) => String(p.date).startsWith(key)).reduce((a, p) => a + p.amount, 0) - fees));
     return { month: key, expected, collected, rate: expected > 0 ? Math.round((collected / expected) * 100) : null };
   });
 };
@@ -451,7 +463,7 @@ exports.getReport = async (req, res, next) => {
     if (kind === "collections") {
       const r = rangeOf(req.query);
       const byInvoice = new Map(list.map((x) => [x.invoice.id, x]));
-      const pays = await collectionsBetween(req.storeId, [...byInvoice.keys()], r.from, r.to);
+      const pays = await collectionsBetween(req.storeId, list, r.from, r.to);
       const rows = pays.map((p) => {
         const x = byInvoice.get(p.salesInvoiceId);
         return { id: p.id, date: p.date, planId: x.plan.id, planNo: x.plan.planNo, customer: x.customer?.name, phone: x.customer?.phone, amount: p.amount, method: L.method(p.paymentMethodId), by: L.uName(p.createdById), remark: p.remark };
@@ -492,7 +504,14 @@ exports.getReport = async (req, res, next) => {
     } else if (kind === "income") {
       const r = rangeOf(req.query);
       const inRange = (iso) => iso >= r.gte.toISOString() && iso <= r.lte.toISOString();
-      const charges = list.filter((x) => inRange(x.plan.createdAt) && x.plan.chargeAmount > 0).map((x) => ({ date: x.plan.createdAt, planId: x.plan.id, planNo: x.plan.planNo, customer: x.customer?.name, amount: x.plan.chargeAmount }));
+      // goods that came back took their share of the charge with them
+      const kept = (x) => {
+        const bill = x.invoice.totalAmount - I.paidFees(x.plan.fees);
+        return bill > 0 ? Math.max(0, 1 - x.invoice.returnedAmount / bill) : 0;
+      };
+      const charges = list
+        .filter((x) => inRange(x.plan.createdAt) && r2(x.plan.chargeAmount * kept(x)) > 0)
+        .map((x) => ({ date: x.plan.createdAt, planId: x.plan.id, planNo: x.plan.planNo, customer: x.customer?.name, amount: r2(x.plan.chargeAmount * kept(x)) }));
       const fees = [];
       list.forEach((x) => x.plan.fees.filter((f) => inRange(f.createdAt)).forEach((f) => fees.push({ date: f.createdAt, planId: x.plan.id, planNo: x.plan.planNo, customer: x.customer?.name, no: f.no, amount: f.amount, status: f.status, by: L.uName(f.createdById) })));
       const settles = await prisma.installmentHistory.findMany({ where: { storeId: req.storeId, action: "settle", createdAt: { gte: r.gte, lte: r.lte } } });

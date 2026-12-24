@@ -2,6 +2,7 @@ const dayjs = require("dayjs");
 const { logger } = require("../utils/logger");
 const { prisma } = require("../config/db");
 const apiError = require("../utils/apiError");
+const { storeTransaction } = require("../utils/storeTransaction");
 const { toDate, tenant, ctxOf, indexBy, r2 } = require("../utils/helperFunction");
 const { nextNo, stockTransaction } = require("../utils/stock/stockWork");
 const { normSerial, byImei, formatError, existingErrors, idLabel, logEvents, STATUS_TEXT } = require("../utils/stock/serials");
@@ -154,7 +155,7 @@ exports.checkSerials = async (req, res, next) => {
  */
 exports.updateSerial = async (req, res, next) => {
   try {
-    const data = await prisma.$transaction(async (tx) => {
+    const data = await storeTransaction(req.storeId, async (tx) => {
       const unit = await tx.serialNumber.findFirst({ where: { storeId: req.storeId, id: req.params.id } });
       if (!unit) throw apiError.notFound("IMEI / serial not found");
       const product = await tx.product.findFirst({ where: { storeId: req.storeId, id: unit.productId }, select: { serialType: true } });

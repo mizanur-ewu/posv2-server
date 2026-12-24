@@ -7,6 +7,7 @@ const { r2, normEmail, normPhone, tenant, indexBy } = require("../utils/helperFu
 const { safeUser } = require("../utils/viewHelper");
 const { checkUnique, checkPassword } = require("./settings.controller");
 const { checkUserLimit } = require("../utils/platform");
+const { storeTransaction } = require("../utils/storeTransaction");
 
 /** SRs and delivery men with their login, open issues, shortages and routes. */
 exports.getAllEmployees = async (req, res, next) => {
@@ -59,12 +60,26 @@ const saveEmployee = async (req, id) => {
   const srMode = e.type === "sr" ? (e.srMode === "orders" ? "orders" : "sells") : null;
 
   let userId = e.type === "delivery_man" ? e.userId || null : existing?.userId || null;
-  if (e.type === "delivery_man" && userId && !(await prisma.user.findFirst({ where: { id: userId, storeId: req.storeId } }))) {
-    throw apiError.badRequest("Linked user not found");
+  const withRole = { include: { role: { select: { key: true, system: true } } } };
+  if (e.type === "delivery_man" && userId) {
+    const user = await prisma.user.findFirst({ where: { id: userId, storeId: req.storeId }, ...withRole });
+    if (!user) throw apiError.badRequest("Linked user not found");
+    // the owner / an Admin can be linked by an Admin or by themselves only
+    const admin = user.isOwner || user.role?.system;
+    if (admin && userId !== existing?.userId && userId !== req.user.id && !req.role?.system) throw apiError.forbidden("Only an Admin can link the owner or an Admin");
   }
 
-  return prisma.$transaction(async (tx) => {
-    let linked = userId ? await tx.user.findFirst({ where: { id: userId, storeId: req.storeId } }) : null;
+  return storeTransaction(req.storeId, async (tx) => {
+    let linked = userId ? await tx.user.findFirst({ where: { id: userId, storeId: req.storeId }, ...withRole }) : null;
+    // This form changes the login (phone, password, on / off) of an SR's own login only. A delivery man may be linked
+    // to any user of the shop, even the owner: becoming an SR gives them a new login, that user stays as they are.
+    if (e.type === "sr" && linked) {
+      const own = !linked.isOwner && !linked.role?.system && (existing?.type === "sr" || linked.role?.key === "sr");
+      if (!own) {
+        linked = null;
+        userId = null;
+      }
+    }
 
     if (e.type === "sr" && srMode === "orders") {
       if (!e.phone) throw apiError.badRequest("Phone is required – the SR logs in with it");

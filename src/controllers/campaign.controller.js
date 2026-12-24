@@ -7,6 +7,7 @@ const { r2, tenant, today } = require("../utils/helperFunction");
 const { getPlatformSettings } = require("../utils/platform");
 const smsService = require("../services/sms/sms");
 const { couponLabel, itemsText } = require("../services/coupon");
+const { storeTransaction } = require("../utils/storeTransaction");
 
 /**
  * Marketing → SMS Campaign. Find customers (what they bought and when, how often they come, what they spent),
@@ -255,10 +256,17 @@ exports.sendCampaign = async (req, res, next) => {
     });
     if (!rows.length) throw apiError.badRequest("None of these customers has a valid mobile number");
     const parts = rows.reduce((a, r) => a + r.parts, 0);
-    if (parts > info.balance) throw apiError.badRequest(`This campaign needs ${parts} SMS, but the SMS balance is ${info.balance}. Buy more SMS or send to fewer customers.`);
 
     const filters = req.body.filters && typeof req.body.filters === "object" ? req.body.filters : {};
-    const campaign = await prisma.$transaction(async (tx) => {
+    // SMS are paid for when they go out, so what is still waiting is already spoken for: checked under the store's lock,
+    // or two campaigns could both be sent on one balance and half of each would stop midway
+    const campaign = await storeTransaction(req.storeId, async (tx) => {
+      const [store, waiting] = await Promise.all([
+        tx.store.findUnique({ where: { id: req.storeId }, select: { smsBalance: true } }),
+        tx.smsLog.aggregate({ where: { storeId: req.storeId, status: "queued", type: { notIn: ["otp", "subscription", "test"] } }, _sum: { parts: true } }),
+      ]);
+      const free = Math.max(0, store.smsBalance - (waiting._sum.parts || 0));
+      if (parts > free) throw apiError.badRequest(`This campaign needs ${parts} SMS, but the SMS balance is ${free}. Buy more SMS or send to fewer customers.`);
       const c = await tx.smsCampaign.create({
         data: { ...tenant(req), name, message, couponId: coupon?.id || null, filters: { ...filters, customerIds: rows.map((r) => r.customerId) }, recipients: rows.length, smsParts: parts, createdById: req.user.id },
       });

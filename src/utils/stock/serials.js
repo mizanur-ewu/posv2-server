@@ -1,6 +1,6 @@
 const dayjs = require("dayjs");
 const { toDate } = require("../helperFunction");
-const { fail, lotAvailable } = require("./stockWork");
+const { fail, lotAvailable, allocate } = require("./stockWork");
 
 /**
  * IMEI / serial register for products with `trackSerial`.
@@ -64,6 +64,24 @@ const numbersOf = (units) => units.flatMap((u) => [u.serial, u.serial2]).filter(
 
 /** Prisma filter: units whose IMEI 1 or IMEI 2 matches (a number, or a filter such as { in } / { contains }). */
 const byImei = (match) => ({ OR: [{ serial: match }, { serial2: match }] });
+
+/**
+ * The lot a shop-stock unit leaves from: its own stock entry first (the lot with its own cost when the entry has
+ * several), else any lot of its product (FEFO → FIFO).
+ */
+const lotOfUnit = async (work, unit) => {
+  if (unit.stockId) {
+    const lots = (await work.loadEntry(unit.stockId)).filter((l) => l.productId === unit.productId);
+    const ownCost = unit.purchasePrice == null ? [] : lots.filter((l) => Math.abs(l.purchasePrice - unit.purchasePrice) < 0.005);
+    const picks = allocate(ownCost, 1, lotAvailable) || allocate(lots, 1, lotAvailable);
+    if (picks) return picks[0].lot;
+  }
+  const skus = await work.tx.stockSummary.findMany({ where: { ...work.where, productId: unit.productId }, select: { id: true } });
+  await work.loadSkus(skus.map((s) => s.id));
+  const picks = allocate(skus.flatMap((s) => work.skuLots(s.id)), 1, lotAvailable);
+  if (!picks) fail(`${work.pName(unit.productId)}: no stock left to give`);
+  return picks[0].lot;
+};
 
 /** Whole number of units. exact: one IMEI per unit; otherwise up to that many (the rest are old units without one). */
 const needCount = (qty, serials, productName, { exact = false, type = "imei" } = {}) => {
@@ -232,6 +250,7 @@ module.exports = {
   cleanUnits,
   numbersOf,
   byImei,
+  lotOfUnit,
   needCount,
   describeUnits,
   existingErrors,

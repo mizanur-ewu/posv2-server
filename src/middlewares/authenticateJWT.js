@@ -2,9 +2,11 @@ const jwt = require("jsonwebtoken");
 const { prisma } = require("../config/db");
 const { logger } = require("../utils/logger");
 const { getPlatformSettings, billingOf } = require("../utils/platform");
+const { ownerLoginRow } = require("../utils/owners");
+const { isTokenError, issuedBefore } = require("../utils/tokens");
 
 /** Requests a read-only (expired) shop can still make besides reading. */
-const ALWAYS_ALLOWED = ["/api/v1/auth/logout", "/api/v1/auth/changePassword", "/api/v1/auth/switchShop"];
+const ALWAYS_ALLOWED = ["/api/v1/auth/logout", "/api/v1/auth/changePassword", "/api/v1/auth/switchShop", "/api/v1/print/qz-sign"];
 
 /**
  * Checks the Bearer token of a shop user, loads the user with role and store, and attaches:
@@ -34,6 +36,8 @@ const authenticateJWT = async (req, res, next) => {
         name: true,
         email: true,
         phone: true,
+        phoneKey: true,
+        passwordChangedAt: true,
         loginWith: true,
         status: true,
         roleId: true,
@@ -49,7 +53,7 @@ const authenticateJWT = async (req, res, next) => {
       logger.warn(`User not found for token`);
       return res.status(401).json({ status: "error", message: "Session expired, please sign in again" });
     }
-    const impersonator = decoded.imp ? { id: decoded.imp, name: decoded.impName || "Platform" } : null;
+    const impersonator = decoded.imp ? { id: decoded.imp, name: decoded.impName || "Platform", exp: decoded.exp } : null;
 
     if (user.status !== "active" && !impersonator) {
       return res.status(401).json({ status: "error", message: "This user is inactive. Ask your admin to activate it." });
@@ -61,11 +65,25 @@ const authenticateJWT = async (req, res, next) => {
       return res.status(401).json({ status: "error", message: "This shop is suspended. Contact support to open it again." });
     }
 
-    const employee = await prisma.employee.findFirst({
-      where: { storeId: user.storeId, userId: user.id },
-      select: { id: true, type: true, srMode: true, status: true, name: true },
-    });
-    if (employee && employee.status !== "active" && !impersonator) {
+    const [employee, loginRow, platformUser] = await Promise.all([
+      prisma.employee.findFirst({
+        where: { storeId: user.storeId, userId: user.id },
+        select: { id: true, type: true, srMode: true, status: true, name: true },
+      }),
+      // an owner in one of their other shops signs in with the login of the main shop
+      !impersonator && user.isOwner && !user.email && !user.phoneKey ? ownerLoginRow(prisma, user.companyId) : null,
+      impersonator ? prisma.platformUser.findUnique({ where: { id: impersonator.id }, select: { status: true } }) : null,
+    ]);
+    // a platform person who was switched off loses the shops they had open too
+    if (impersonator && platformUser?.status !== "active") {
+      return res.status(401).json({ status: "error", message: "Session expired, please sign in again" });
+    }
+    // the password was changed since this device signed in
+    if (!impersonator && issuedBefore(decoded, (loginRow || user).passwordChangedAt)) {
+      return res.status(401).json({ status: "error", message: "The password was changed. Sign in with the new one." });
+    }
+    // an owner / admin who is also on the delivery list is never locked out by it
+    if (employee && employee.status !== "active" && !impersonator && !user.isOwner && !user.role?.system) {
       return res.status(401).json({ status: "error", message: "This SR is inactive. Ask your manager to activate the SR." });
     }
 
@@ -87,6 +105,8 @@ const authenticateJWT = async (req, res, next) => {
     req.impersonator = impersonator;
     next();
   } catch (err) {
+    // only a bad token signs the person out; the database being away for a moment must not
+    if (!isTokenError(err)) return next(err);
     logger.warn(`Invalid token: ${err.message}`);
     return res.status(401).json({ status: "error", message: "Session expired, please sign in again" });
   }

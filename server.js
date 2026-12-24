@@ -8,12 +8,15 @@ require("./src/cron/cronJobs"); // initialize all cron jobs
 const express = require("express");
 const cors = require("cors");
 const helmet = require("helmet");
-const rateLimit = require("express-rate-limit");
+const { rateLimit, ipKeyGenerator } = require("express-rate-limit");
+const jwt = require("jsonwebtoken");
 const { logger } = require("./src/utils/logger");
 const apiError = require("./src/utils/apiError");
 const { connectDB, prisma } = require("./src/config/db");
 const globalErrorHandler = require("./src/middlewares/globalErrorHandler");
 const rateLimitHandler = require("./src/utils/rateLimitHandler");
+const onePressOneSave = require("./src/middlewares/onePressOneSave");
+const compressJson = require("./src/middlewares/compressJson");
 
 const authRoutes = require("./src/routes/auth.routes");
 const settingsRoutes = require("./src/routes/settings.routes");
@@ -41,6 +44,9 @@ const installmentRoutes = require("./src/routes/installment.routes");
 const printRoutes = require("./src/routes/print.routes");
 
 const app = express();
+// Behind a web server on this machine or network (nginx …): take the visitor's own address from it, so the limits
+// below count each visitor, not the web server. An address sent by anyone else is not believed.
+app.set("trust proxy", "loopback, linklocal, uniquelocal");
 
 // ======================
 // Security Middlewares
@@ -72,6 +78,7 @@ const allowedOrigins = (process.env.ALLOWED_ORIGINS || "")
   .map((o) => o.trim())
   .filter(Boolean);
 app.use(cors(allowedOrigins.length ? { origin: allowedOrigins } : undefined));
+app.use(compressJson);
 
 // Uploaded pictures (uploads/products, uploads/logo, uploads/user – see src/utils/uploads.js). Public on
 // purpose: an <img> can't send the sign-in token, and every file has a long random name. A changed picture
@@ -97,11 +104,32 @@ app.use(
 // 3. Body Parser with Limit (stock entries / sales returns can carry many lines)
 app.use(express.json({ limit: "1mb" }));
 app.use(express.urlencoded({ extended: true, limit: "1mb" }));
+// an empty row in a list (lines, payments …) is no row
+app.use((req, res, next) => {
+  if (req.body && typeof req.body === "object" && !Array.isArray(req.body)) {
+    for (const [k, v] of Object.entries(req.body)) if (Array.isArray(v) && v.includes(null)) req.body[k] = v.filter((x) => x !== null);
+  }
+  next();
+});
 
 // 4. Rate Limiter (Brute force + Abuse Protection)
+// A signed-in person has a limit of their own: tills behind one internet line (or one mobile operator
+// address) don't use up each other's. Without a valid sign-in it counts per address.
+const limitKey = (req) => {
+  const token = String(req.headers.authorization || "").replace(/^Bearer /, "");
+  if (token) {
+    try {
+      return `user:${jwt.verify(token, process.env.JWT_SECRET).id}`;
+    } catch {
+      /* not signed in: by address */
+    }
+  }
+  return ipKeyGenerator(req.ip || "");
+};
 const generalLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
   max: 3000, // a POS screen refreshes many lists – keep this generous
+  keyGenerator: limitKey,
   standardHeaders: true,
   legacyHeaders: false,
   handler: rateLimitHandler,
@@ -115,17 +143,23 @@ const authLimiter = rateLimit({
 });
 
 app.use("/api/v1/", generalLimiter); // সব API রুটে
-app.use("/api/v1/auth/login", authLimiter); // লগইন রুটে কঠিন লিমিট
+// sign-ins that work don't count: many people can sit behind one address of a mobile operator
+app.use("/api/v1/auth/login", rateLimit({ windowMs: 15 * 60 * 1000, max: 50, skipSuccessfulRequests: true, handler: rateLimitHandler }));
 app.use("/api/v1/auth/signup", authLimiter); // new shops: same strict limit
 app.use("/api/v1/auth/forgot", authLimiter); // SMS codes
 app.use("/api/v1/auth/reset", authLimiter);
 
-// Logger middleware (passwords and photo data are never written to the log)
+// Logger middleware (passwords, codes, pictures and people's private data are never written to the log, however deep)
+const PRIVATE = /password|secret|^code$|token|signature|^nid|nidNo|image|logo|photo|picture|phone|email|address|guarantor/i;
+const forLog = (v, depth = 0) => {
+  if (Array.isArray(v)) return depth > 5 ? "…" : v.slice(0, 50).map((x) => forLog(x, depth + 1));
+  if (v && typeof v === "object") return depth > 5 ? "…" : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, PRIVATE.test(k) && x ? "***" : forLog(x, depth + 1)]));
+  return typeof v === "string" && v.length > 300 ? `${v.slice(0, 300)}…` : v;
+};
 app.use((req, res, next) => {
-  const { password, currentPassword, newPassword, code, image, logo, photo, ...body } = req.body || {};
   logger.info(`${req.method} ${req.originalUrl}`, {
-    body,
-    query: req.query,
+    body: forLog(req.body || {}),
+    query: forLog(req.query),
   });
   next();
 });
@@ -137,6 +171,9 @@ app.get("/", (req, res) => {
     port: process.env.PORT || 4000,
   });
 });
+
+// The same save sent again after a lost answer is not saved twice (the app sends ?rk= with every change)
+app.use("/api/v1", onePressOneSave);
 
 // API routes
 app.use("/api/v1/auth", authRoutes);

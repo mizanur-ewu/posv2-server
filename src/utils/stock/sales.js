@@ -1,5 +1,5 @@
 const dayjs = require("dayjs");
-const { r2, r3, r6, toDate, ymd, today } = require("../helperFunction");
+const { r2, r3, r6, toDate, ymd, today, pastDay } = require("../helperFunction");
 const { fail, lotAvailable, allocate, nextNo } = require("./stockWork");
 const { takeSerials, markSold, backInStock, checkUnnamed, logEvents, normSerial } = require("./serials");
 const { postAdjustment } = require("./adjustment");
@@ -44,7 +44,7 @@ const createInvoice = async (work, payload) => {
     deliveryManId = null,
     issueId = null,
     salesOrderId = null,
-    lines = [],
+    lines: rawLines = [],
     billDiscount = 0,
     voucherAmount = 0,
     couponId = null, // POS coupon (src/services/coupon.js): its discount is voucherAmount
@@ -58,8 +58,10 @@ const createInvoice = async (work, payload) => {
     wholeTaka = false,
     allowDue = true,
     replace = null,
+    keep = null, // { invoiceNo, soldById } of the invoice this one replaces (an edited sales return)
   } = payload;
   const paidLater = r2(replace?.paidLater || 0);
+  const lines = (Array.isArray(rawLines) ? rawLines : []).filter(Boolean);
 
   if (!lines.length) fail("Invoice has no lines");
   const issue = issueId ? await work.loadIssue(issueId) : null;
@@ -94,7 +96,7 @@ const createInvoice = async (work, payload) => {
       su = { ...u, saleQty, salePrice, gross: r2(saleQty * salePrice) };
       ln = { ...raw, quantity, unitPrice: r2(salePrice / u.factor) };
     }
-    if (!(Number(ln.quantity) > 0)) fail(`${work.pName(sku.productId)}: quantity must be greater than 0`);
+    if (!(r3(ln.quantity) > 0)) fail(`${work.pName(sku.productId)}: quantity must be greater than 0`);
     if (ln.unitPrice !== undefined && ln.unitPrice !== null && !(Number(ln.unitPrice) >= 0)) fail("Price can't be negative");
     let picks;
     if (issue) {
@@ -123,6 +125,8 @@ const createInvoice = async (work, payload) => {
     if (!product?.trackSerial) continue;
     if (issue) fail(`${work.pName(product.id)} has IMEI / serial numbers: sell it from POS, not through a sales out`);
     const rows = await takeSerials(tx, ctx, { product: { ...product, name: work.pName(product.id) }, serials: ln.serials, quantity: ln.quantity });
+    const twice = rows.find((r) => serialRows.some((s) => s.rows.some((x) => x.id === r.id)));
+    if (twice) fail(`IMEI / serial ${twice.serial} is on two lines of this bill`);
     if (rows.length) serialRows.push({ rows, product });
     unnamed.set(product.id, (unnamed.get(product.id) || 0) + Number(ln.quantity) - rows.length);
   }
@@ -135,21 +139,24 @@ const createInvoice = async (work, payload) => {
   plan.forEach(({ ln, sku, picks, su }) => {
     const unitPrice = r2(ln.unitPrice ?? sku.sellingPrice);
     const lineQty = r3(ln.quantity);
+    // the line's amount (in the unit it was sold in), shared over its lots by quantity: the last lot takes the rest,
+    // so the lots always add up to the line the customer saw
+    const lineGross = su?.gross ?? r2(lineQty * unitPrice);
     const lineDiscount = r2(ln.discount || 0);
+    if (!(lineDiscount >= 0)) fail("Discount can't be negative");
+    if (lineDiscount > lineGross + 0.005) fail(`${work.pName(sku.productId)}: the discount can't be more than the price`);
     let discLeft = lineDiscount;
-    // sold in another unit: the line's amount is saleQty × salePrice (exact), shared over the lots by quantity
-    let grossLeft = su?.gross ?? 0;
+    let grossLeft = lineGross;
     let saleQtyLeft = su?.saleQty ?? 0;
     picks.forEach((p, idx) => {
       const lot = work.lot(p.lot.id);
       const last = idx === picks.length - 1;
-      const share = last ? discLeft : r2((lineDiscount * p.q) / lineQty);
+      const share = last ? discLeft : Math.min(discLeft, r2((lineDiscount * p.q) / lineQty));
       discLeft = r2(discLeft - share);
-      let gross = r2(p.q * unitPrice);
+      const gross = last ? grossLeft : Math.min(grossLeft, r2((lineGross * p.q) / lineQty));
+      grossLeft = r2(grossLeft - gross);
       let saleFields = {};
       if (su) {
-        gross = last ? grossLeft : r2((su.gross * p.q) / lineQty);
-        grossLeft = r2(grossLeft - gross);
         const saleQty = last ? saleQtyLeft : r3((su.saleQty * p.q) / lineQty);
         saleQtyLeft = r3(saleQtyLeft - saleQty);
         saleFields = { saleUnitCode: su.code, saleUnitName: su.name, saleFactor: su.factor, saleQty, salePrice: su.salePrice };
@@ -192,6 +199,7 @@ const createInvoice = async (work, payload) => {
   // discounts can take the bill down to 0, never below: more would be saved as a discount that was never given
   if (!(Number(billDiscount || 0) >= 0)) fail("Discount can't be negative");
   if (inv.totalDiscount > inv.subtotal + 0.005) fail("Discount can't be more than the bill");
+  if (!(inv.vatPercent >= 0 && inv.vatPercent <= 100)) fail("VAT must be between 0 and 100%");
   const taxable = Math.max(0, inv.subtotal - inv.totalDiscount);
   inv.vatAmount = r2((taxable * inv.vatPercent) / 100);
   inv.totalAmount = r2(taxable + inv.vatAmount);
@@ -233,7 +241,8 @@ const createInvoice = async (work, payload) => {
         paymentMethodId: p.paymentMethodId,
         date: toDate(when),
         remark: p.reference ? String(p.reference).trim().slice(0, 60) || null : null,
-        createdById: ctx.userId,
+        // an edited sale's money stays in the drawer of the person who sold it (as its date and number do)
+        createdById: replace?.soldById || ctx.userId,
       });
     }
   });
@@ -264,9 +273,9 @@ const createInvoice = async (work, payload) => {
     data: {
       ...work.tenant,
       ...inv,
-      invoiceNo: await nextNo(tx, ctx, "SI"),
+      invoiceNo: keep?.invoiceNo || (await nextNo(tx, ctx, "SI")),
       channel,
-      soldById: ctx.userId,
+      soldById: keep?.soldById || ctx.userId,
       soldToId,
       srId,
       deliveryManId,
@@ -304,7 +313,9 @@ const logUnnamed = (tx, ctx, unnamed, invoice, when, note = "") =>
 const warrantyLock = async (client, where, invoiceId) => {
   const units = await client.serialNumber.findMany({ where: { ...where, invoiceId }, select: { id: true, serial: true, replacedFromId: true, replacedById: true } });
   if (!units.length) return null;
-  const hit = units.find((u) => u.replacedFromId || u.replacedById);
+  // the unit given for a faulty one holds the sale of that faulty unit, not a later sale of its own
+  // (it came back in good condition and was sold again)
+  const hit = units.find((u) => u.replacedById || (u.replacedFromId && units.some((x) => x.id === u.replacedFromId)));
   if (hit) return `IMEI ${hit.serial} was replaced under warranty`;
   const claim = await client.warrantyClaim.findFirst({
     where: { ...where, serialId: { in: units.map((u) => u.id) }, status: { in: ["received", "at_service", "ready", "replaced"] } },
@@ -320,6 +331,7 @@ const receivePayment = async (tx, ctx, invoiceId, { amount, paymentMethodId, dat
   const amt = r2(Number(amount) || 0);
   if (!(amt > 0)) fail("Enter an amount");
   if (amt > inv.totalDue + 0.001) fail("Amount is more than due");
+  const day = pastDay(date, { min: inv.soldDate, minText: `The date can't be before the sale (${inv.invoiceNo})` });
   await checkMethods(tx, [paymentMethodId || "x"]);
   await tx.customerPayment.create({
     data: {
@@ -330,7 +342,7 @@ const receivePayment = async (tx, ctx, invoiceId, { amount, paymentMethodId, dat
       issueId: null,
       amount: amt,
       paymentMethodId,
-      date: toDate(date || dayjs()),
+      date: toDate(day),
       createdById: ctx.userId,
       dueCollection: true,
       collectionId: collectionId || null,
@@ -400,7 +412,7 @@ const updateInvoice = async (work, invoiceId, payload) => {
     wholeTaka: true,
     soldDate: inv.soldDate,
     remark: inv.remark,
-    replace: { id: inv.id, invoiceNo: inv.invoiceNo, paidLater, keptUnits: new Set(inv.details.filter((d) => d.saleUnitCode).map((d) => `${d.stockSummaryId}|${d.saleUnitCode}`)) },
+    replace: { id: inv.id, invoiceNo: inv.invoiceNo, soldById: inv.soldById, paidLater, keptUnits: new Set(inv.details.filter((d) => d.saleUnitCode).map((d) => `${d.stockSummaryId}|${d.saleUnitCode}`)) },
   });
   // history: units taken off the sale are back in stock, units added are sold
   const after = await tx.serialNumber.findMany({ where: { ...work.where, invoiceId, status: "sold" }, select: { id: true, productId: true } });
@@ -470,7 +482,7 @@ const createReturn = async (work, { invoiceId, lines = [], paymentMethodId, reas
   const { tx, ctx } = work;
   const inv = await tx.salesInvoice.findFirst({ where: { ...work.where, id: invoiceId }, include: { details: true } });
   if (!inv) fail("Invoice not found");
-  const valid = lines.filter((l) => Number(l.quantity) > 0);
+  const valid = (Array.isArray(lines) ? lines : []).filter((l) => Number(l?.quantity) > 0);
   if (!valid.length) fail("Enter return quantity for at least one line");
   if (paymentMethodId) await checkMethods(tx, [paymentMethodId]);
   await work.loadLots(inv.details.map((d) => d.stockDetailsId));
@@ -481,7 +493,10 @@ const createReturn = async (work, { invoiceId, lines = [], paymentMethodId, reas
   let total = 0;
   // the invoice total spread over its lines: bill discount / voucher taken off, VAT added
   const lineSum = inv.details.reduce((a, d) => a + d.total, 0);
-  const payFactor = lineSum > 0 ? inv.totalAmount / lineSum : 0;
+  // late fees paid on an installment sale are not part of the goods, so they are not given back
+  const plan = await tx.installmentPlan.findUnique({ where: { salesInvoiceId: inv.id }, select: { fees: { where: { status: "paid" }, select: { amount: true } } } });
+  const bill = r2(inv.totalAmount - (plan?.fees || []).reduce((a, f) => a + f.amount, 0));
+  const payFactor = lineSum > 0 ? bill / lineSum : 0;
   for (const l of valid) {
     const d = inv.details.find((x) => x.id === l.invoiceDetailsId);
     if (!d) fail("Invoice line not found");
@@ -558,11 +573,25 @@ const createReturn = async (work, { invoiceId, lines = [], paymentMethodId, reas
         events.push({ serialId: u.row.id, productId: u.row.productId, type: "returned_defective", refNo: returnNo, invoiceId: inv.id, note: `Defective, not sellable (${refNo})` });
       }
     }
+    // a claim still open on a unit that came back is over: the customer got the money, not the repair
+    const open = await tx.warrantyClaim.findMany({ where: { ...work.where, serialId: { in: ids }, status: { in: ["received", "at_service", "ready"] } } });
+    for (const c of open) {
+      await tx.warrantyClaim.update({
+        where: { id: c.id },
+        data: { status: "rejected", deliveredDate: toDate(today()), note: [c.note, `Closed: the sale was returned (${returnNo})`].filter(Boolean).join(" · ").slice(0, 1000) },
+      });
+      events.push({ serialId: c.serialId, productId: c.productId, type: "claim_status", refNo: c.claimNo, claimId: c.id, note: "rejected" });
+    }
     await logEvents(tx, ctx, events);
   }
 
-  // never more than what is left of the invoice (rounding of the last unit)
-  const totalAmount = r2(Math.min(total, inv.totalAmount - inv.returnedAmount));
+  // never more than what is left of the invoice; when the last unit comes back, all that is left of it
+  // (each line is rounded, so the lines can add up to a paisa more or less)
+  const leftOfInvoice = Math.max(0, r2(bill - inv.returnedAmount));
+  const allBack = inv.details.every((d) => d.salesQuantity - d.returnedQuantity <= 0.0005);
+  const totalAmount = allBack && Math.abs(leftOfInvoice - total) < 1 ? leftOfInvoice : r2(Math.min(total, leftOfInvoice));
+  const lastRow = rows[rows.length - 1];
+  lastRow.amount = Math.max(0, r2(lastRow.amount + totalAmount - rows.reduce((a, r) => a + r.amount, 0)));
   const dueBefore = Math.max(0, inv.totalDue);
   const dueAdjusted = r2(Math.min(dueBefore, totalAmount));
   const refundAmount = r2(totalAmount - dueAdjusted);

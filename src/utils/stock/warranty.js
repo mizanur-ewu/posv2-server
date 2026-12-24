@@ -1,25 +1,11 @@
 const dayjs = require("dayjs");
 const { toDate, today } = require("../helperFunction");
-const { fail, lotAvailable, allocate, nextNo } = require("./stockWork");
-const { normSerial, byImei, formatError, existingErrors, logEvents, STATUS_TEXT } = require("./serials");
+const { fail, nextNo } = require("./stockWork");
+const { normSerial, byImei, lotOfUnit, formatError, existingErrors, logEvents, STATUS_TEXT } = require("./serials");
 const { postAdjustment } = require("./adjustment");
 
 /** Who gives the unit the customer gets for a warranty claim. */
 const REPLACE_VIA = { shop: "shop stock", supplier: "the supplier", brand: "the brand service centre" };
-
-/** The lot a shop-stock unit leaves from: its own stock entry first, else any lot of its product (FEFO → FIFO). */
-const lotOfUnit = async (work, unit) => {
-  if (unit.stockId) {
-    const lots = (await work.loadEntry(unit.stockId)).filter((l) => l.productId === unit.productId);
-    const picks = allocate(lots, 1, lotAvailable);
-    if (picks) return picks[0].lot;
-  }
-  const skus = await work.tx.stockSummary.findMany({ where: { ...work.where, productId: unit.productId }, select: { id: true } });
-  await work.loadSkus(skus.map((s) => s.id));
-  const picks = allocate(skus.flatMap((s) => work.skuLots(s.id)), 1, lotAvailable);
-  if (!picks) fail(`${work.pName(unit.productId)}: no stock left to give`);
-  return picks[0].lot;
-};
 
 /**
  * A claim ends with the customer getting another unit. All in one transaction:

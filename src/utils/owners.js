@@ -7,7 +7,7 @@
 
 /** The owner rows of a company, one per shop: [{ id, storeId, status, email, phoneKey }]. */
 const ownerRows = (client, companyId) =>
-  client.user.findMany({ where: { companyId, isOwner: true }, select: { id: true, storeId: true, status: true, email: true, phoneKey: true, password: true } });
+  client.user.findMany({ where: { companyId, isOwner: true }, select: { id: true, storeId: true, status: true, email: true, phoneKey: true, password: true, passwordChangedAt: true } });
 
 /** The owner row that signs in (has an email or phone). */
 const ownerLoginRow = async (client, companyId) => {

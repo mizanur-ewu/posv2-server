@@ -13,6 +13,9 @@ const { shopMethodIds, cleanMethodIds } = require("../utils/stock/constants");
 const { addCoreUnits } = require("../utils/units");
 const { safeUser } = require("../utils/viewHelper");
 const { imageFromBody, withUpload, removeStoreUploads } = require("../utils/uploads");
+const { wipeBusinessData } = require("../utils/shopData");
+const { removeStoreDocs } = require("../services/installment/docs");
+const { ownerLoginRow } = require("../utils/owners");
 
 /** Paper sizes a sales receipt can print on (Store.receiptSize). */
 const RECEIPT_SIZES = ["58mm", "80mm", "a5", "a4"];
@@ -271,7 +274,8 @@ exports.requestSms = async (req, res, next) => {
 exports.getSmsLog = async (req, res, next) => {
   try {
     const data = await prisma.smsLog.findMany({ where: { storeId: req.storeId }, orderBy: { createdAt: "desc" }, take: 300 });
-    return res.status(200).json({ status: "success", data });
+    // a password code is for the person it was sent to: whoever reads this list could sign in as them
+    return res.status(200).json({ status: "success", data: data.map((l) => ({ ...l, message: smsService.maskCode(l) })) });
   } catch (error) {
     next(error);
   }
@@ -326,6 +330,7 @@ exports.updateRole = async (req, res, next) => {
     const role = await prisma.role.findFirst({ where: { id: req.params.id, storeId: req.storeId } });
     if (!role) throw apiError.notFound("Role not found");
     if (role.system) throw apiError.badRequest("Admin has every permission and cannot be edited.");
+    if (role.id === req.user.roleId) throw apiError.forbidden("You can't change your own role. Ask an Admin.");
     const name = String(req.body.name ?? role.name).trim();
     if (!name) throw apiError.badRequest("Role name is required");
     const updated = await prisma.role.update({
@@ -371,26 +376,34 @@ const userFields = async (req) => {
   return clean;
 };
 
+/** Only an Admin may give the Admin role, or change how an Admin signs in (a role with Settings › edit is not an Admin). */
+const isAdmin = (req) => !!req.role?.system;
+
 /** New user (Settings → Users). */
 exports.createUser = async (req, res, next) => {
   try {
     const clean = await userFields(req);
     await checkUnique(prisma, clean);
     checkPassword(req.body.password);
-    if (req.body.status !== "inactive") await checkUserLimit(prisma, req.storeId);
+    const giveAdmin = await prisma.role.count({ where: { id: req.body.roleId, storeId: req.storeId, system: true } });
+    if (giveAdmin && !isAdmin(req)) throw apiError.forbidden("Only an Admin can give the Admin role");
     const photo = imageFromBody(req.body.photo, "user");
     const password = await bcrypt.hash(String(req.body.password), 10);
     const user = await withUpload("user", req.storeId, photo || undefined, null, (photoPath) =>
-      prisma.user.create({
-        data: {
-          ...tenant(req),
-          ...clean,
-          ...(photoPath ? { photo: photoPath } : {}),
-          loginWith: clean.email ? "email" : "phone",
-          roleId: req.body.roleId,
-          status: req.body.status === "inactive" ? "inactive" : "active",
-          password,
-        },
+      // counted and saved under the store's lock: several at once can't pass the plan's user limit
+      storeTransaction(req.storeId, async (tx) => {
+        if (req.body.status !== "inactive") await checkUserLimit(tx, req.storeId);
+        return tx.user.create({
+          data: {
+            ...tenant(req),
+            ...clean,
+            ...(photoPath ? { photo: photoPath } : {}),
+            loginWith: clean.email ? "email" : "phone",
+            roleId: req.body.roleId,
+            status: req.body.status === "inactive" ? "inactive" : "active",
+            password,
+          },
+        });
       }),
     );
     return res.status(201).json({ status: "success", message: `${user.name} can now log in`, data: safeUser(user) });
@@ -407,7 +420,7 @@ exports.createUser = async (req, res, next) => {
 exports.updateUser = async (req, res, next) => {
   try {
     const id = req.params.id;
-    const u = await prisma.user.findFirst({ where: { id, storeId: req.storeId } });
+    const u = await prisma.user.findFirst({ where: { id, storeId: req.storeId }, include: { role: { select: { system: true } } } });
     if (!u) throw apiError.notFound("User not found");
     // the owner's row in one of their other shops has no login of its own: they sign in from the main shop
     if (u.isOwner && !u.email && !u.phoneKey) throw apiError.badRequest("The owner signs in with the login of their main shop. Change it there.");
@@ -419,6 +432,14 @@ exports.updateUser = async (req, res, next) => {
     }
     if (u.isOwner && id !== req.user.id && (status === "inactive" || req.body.roleId !== u.roleId)) {
       throw apiError.badRequest("The business owner cannot be deactivated or given another role");
+    }
+    // how someone signs in decides who gets into the shop: the owner's only by the owner, an Admin's only by an Admin
+    const signIn = clean.email !== (u.email || null) || clean.phoneKey !== (u.phoneKey || null) || !!req.body.password;
+    if (signIn && u.isOwner && id !== req.user.id) throw apiError.forbidden("Only the owner can change the owner's phone, email or password");
+    if (!isAdmin(req) && id !== req.user.id) {
+      const toAdmin = req.body.roleId !== u.roleId && (await prisma.role.count({ where: { id: req.body.roleId, storeId: req.storeId, system: true } }));
+      if (toAdmin) throw apiError.forbidden("Only an Admin can give the Admin role");
+      if (u.role?.system && (signIn || status !== u.status || req.body.roleId !== u.roleId)) throw apiError.forbidden("Only an Admin can change an Admin");
     }
     if (u.status !== "active" && status === "active") await checkUserLimit(prisma, req.storeId);
     const data = { ...clean, roleId: req.body.roleId, status };
@@ -452,41 +473,23 @@ exports.updateUser = async (req, res, next) => {
  */
 exports.clearData = async (req, res, next) => {
   try {
+    // nothing brings the data back: the person proves it is them (a platform person who opened the shop: with their own password)
+    const password = String(req.body?.password || "");
+    if (!password) throw apiError.badRequest("Type your password to clear all data");
+    const me = req.impersonator
+      ? await prisma.platformUser.findUnique({ where: { id: req.impersonator.id }, select: { password: true } })
+      : (req.user.isOwner && (await ownerLoginRow(prisma, req.companyId))) || (await prisma.user.findUnique({ where: { id: req.user.id }, select: { password: true } }));
+    if (!me || !(await bcrypt.compare(password, me.password))) throw apiError.badRequest("The password is wrong. Nothing was cleared.");
+
     const where = { storeId: req.storeId };
     await storeTransaction(req.storeId, async (tx) => {
-      await tx.salesReturnDetails.deleteMany({ where });
-      await tx.salesReturn.deleteMany({ where });
-      await tx.customerPayment.deleteMany({ where });
-      await tx.invoiceDetails.deleteMany({ where });
-      await tx.salesInvoice.deleteMany({ where });
-      await tx.salesOrderDetails.deleteMany({ where });
-      await tx.salesOrder.deleteMany({ where });
-      await tx.issueExpense.deleteMany({ where });
-      await tx.productIssueDetails.deleteMany({ where });
-      await tx.productIssue.deleteMany({ where });
-      await tx.stockAdjustment.deleteMany({ where });
-      await tx.discount.deleteMany({ where });
-      await tx.supplierPayment.deleteMany({ where });
-      await tx.stockDetails.deleteMany({ where });
-      await tx.stockSummary.deleteMany({ where });
-      await tx.stock.deleteMany({ where });
-      await tx.product.deleteMany({ where });
-      await tx.unit.deleteMany({ where });
-      await tx.subCategory.deleteMany({ where });
-      await tx.category.deleteMany({ where });
-      await tx.brand.deleteMany({ where });
-      await tx.supplier.deleteMany({ where });
-      await tx.expense.deleteMany({ where });
-      await tx.expenseCategory.deleteMany({ where });
-      await tx.staffDue.deleteMany({ where });
-      await tx.customer.deleteMany({ where });
-      await tx.route.deleteMany({ where });
-      await tx.area.deleteMany({ where });
-      await tx.notification.deleteMany({ where });
-      await tx.counter.deleteMany({ where });
+      await wipeBusinessData(tx, req.storeId);
       // SRs who log in are accounts, not data: keep their employee record so the login keeps working
       await tx.employee.deleteMany({ where: { ...where, userId: null } });
+      // as a new shop: the setup assistant shows again (without it there would be no unit to add a product with)
+      await tx.store.update({ where: { id: req.storeId }, data: { setupPending: true } });
     });
+    await removeStoreDocs(req.storeId); // customers' identity pictures (installments)
     await removeStoreUploads(req.storeId, ["products"]); // the product photos went with the products; logo and user photos stay
     logger.info(`All data cleared for store ${req.storeCode} by ${req.user.id}`);
     return res.status(200).json({ status: "success", message: "All data has been cleared", data: null });

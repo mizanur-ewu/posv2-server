@@ -1,8 +1,8 @@
 const dayjs = require("dayjs");
-const { r2, r3, toDate, today } = require("../helperFunction");
+const { r2, r3, toDate, today, pastDay } = require("../helperFunction");
 const { ADJUSTMENT_TYPES } = require("./constants");
 const { fail, lotAvailable, allocate, nextNo, sweepDiscounts } = require("./stockWork");
-const { addSerials, takeSerials, markGone, backInStock, checkUnnamed, cleanSerials, byImei, logEvents, STATUS_TEXT } = require("./serials");
+const { addSerials, takeSerials, markGone, backInStock, checkUnnamed, cleanSerials, byImei, lotOfUnit, logEvents, STATUS_TEXT } = require("./serials");
 
 /* ------------------------------------------------------------------ */
 /* Stock return & adjustment                                           */
@@ -15,7 +15,8 @@ const supplierOfLot = async (work, lot) => {
   return stock?.supplierId || null;
 };
 
-const postAdjustment = async (work, { lot, type, quantity, reason, supplierId, date, refNo }) => {
+/** unitCost: what the supplier owes per unit when it isn't the lot's own cost (an IMEI unit has its own). */
+const postAdjustment = async (work, { lot, type, quantity, reason, supplierId, date, refNo, unitCost = null }) => {
   // also used for the system losses (defective customer return, warranty replacement): one IMEI unit each
   const meta = ADJUSTMENT_TYPES[type];
   lot.adjustQuantity = r3(lot.adjustQuantity + (meta.direction === "out" ? quantity : -quantity));
@@ -30,7 +31,7 @@ const postAdjustment = async (work, { lot, type, quantity, reason, supplierId, d
       quantity: r3(quantity),
       reason: reason || "",
       supplierId: type === "supplier_return" ? supplierId || (await supplierOfLot(work, lot)) : null,
-      amount: r2(quantity * lot.purchasePrice),
+      amount: r2(quantity * (unitCost ?? lot.purchasePrice)),
       date: toDate(date),
       createdById: work.ctx.userId,
     },
@@ -53,6 +54,45 @@ const systemReason = (a) => {
 };
 
 /**
+ * Named IMEI units leave one by one, each from the lot of its own stock entry (lots hold the cost and the supplier,
+ * and the shop's oldest lot may be another supplier's). A return to the supplier goes to the unit's own supplier
+ * at the unit's own cost, also when only another entry's lot is left to take it from.
+ */
+const takeUnits = async (work, rows, { type, reason, supplierId, when, refNo, lotId }) => {
+  const groups = new Map();
+  for (const row of rows) {
+    let lot = null;
+    if (lotId) {
+      lot = work.lot(lotId);
+      if (row.stockId && lot.rootStockId !== row.stockId) fail(`IMEI / serial ${row.serial} came in with another stock entry, not in this lot`);
+      if (lotAvailable(lot) < 1) fail(`Only ${lotAvailable(lot)} available in this lot`);
+    } else lot = await lotOfUnit(work, row);
+    let supplier = supplierId || null;
+    let unitCost = null;
+    if (type === "supplier_return" && row.stockId && lot.rootStockId !== row.stockId) {
+      const own = await work.tx.stock.findFirst({ where: { ...work.where, id: row.stockId }, select: { supplierId: true } });
+      supplier = supplier || own?.supplierId || null;
+      unitCost = row.purchasePrice ?? null;
+    }
+    const key = [lot.id, supplier, unitCost].join("|");
+    if (!groups.has(key)) groups.set(key, { lot, supplier, unitCost, n: 0 });
+    groups.get(key).n += 1;
+    lot.adjustQuantity = r3(lot.adjustQuantity + 1); // held for this unit while the others choose theirs
+  }
+  const records = [];
+  for (const g of groups.values()) {
+    g.lot.adjustQuantity = r3(g.lot.adjustQuantity - g.n); // postAdjustment books it
+    records.push(await postAdjustment(work, { lot: g.lot, type, quantity: g.n, reason, supplierId: g.supplier, date: when, refNo, unitCost: g.unitCost }));
+    work.recalc(g.lot.stockSummaryId);
+  }
+  return records;
+};
+
+const checkSupplier = async (work, supplierId) => {
+  if (supplierId && !(await work.tx.supplier.findFirst({ where: { ...work.where, id: supplierId }, select: { id: true } }))) fail("Supplier not found");
+};
+
+/**
  * Manual stock adjustment.
  * "out" types take stock out of one lot (lotId) or across the SKU's lots FEFO → FIFO.
  * "in" (count gain) adds back to the chosen lot, or the SKU's latest lot.
@@ -61,6 +101,7 @@ const createAdjustment = async (work, { type, skuId, lotId, quantity, reason, su
   const meta = checkType(type);
   const q = r3(quantity);
   if (!(q > 0)) fail("Quantity must be greater than 0");
+  await checkSupplier(work, supplierId);
   await work.loadSkus([skuId]);
   const sku = work.sku(skuId);
   if (!sku) fail("Select a SKU");
@@ -73,18 +114,19 @@ const createAdjustment = async (work, { type, skuId, lotId, quantity, reason, su
   const lots = work.skuLots(skuId).filter((l) => !lotId || l.id === lotId);
   if (!lots.length) fail("Lot not found");
 
+  const refNo = await nextNo(work.tx, work.ctx, "AD");
+  const when = pastDay(date);
+  const records = [];
   let picks;
   if (meta.direction === "out") {
-    picks = allocate(lots, q, lotAvailable);
+    if (outRows?.length) records.push(...(await takeUnits(work, outRows, { type, reason, supplierId, when, refNo, lotId })));
+    const rest = r3(q - (outRows?.length || 0));
+    picks = rest > 0 ? allocate(lots, rest, lotAvailable) : [];
     if (!picks) fail(`Only ${r3(lots.reduce((a, l) => a + Math.max(0, lotAvailable(l)), 0))} available${lotId ? " in this lot" : ""}`);
   } else {
     const lot = lotId ? lots[0] : [...lots].sort((a, b) => dayjs(b.date).valueOf() - dayjs(a.date).valueOf() || b.seq - a.seq)[0];
     picks = [{ lot, q }];
   }
-
-  const refNo = await nextNo(work.tx, work.ctx, "AD");
-  const when = date ? dayjs(date).format("YYYY-MM-DD") : today();
-  const records = [];
   for (const { lot, q: lq } of picks) {
     records.push(await postAdjustment(work, { lot: work.lot(lot.id), type, quantity: lq, reason, supplierId, date: when, refNo }));
   }
@@ -100,7 +142,8 @@ const createAdjustment = async (work, { type, skuId, lotId, quantity, reason, su
  * Return / adjust stock of one stock entry, lot by lot.
  * items: [{ lotId, quantity }] — lots of the entry, including its repriced / discount split lots.
  */
-const adjustStockEntry = async (work, { stockId, type, items = [], reason, date }) => {
+const adjustStockEntry = async (work, { stockId, type, items: rawItems = [], reason, date }) => {
+  const items = (Array.isArray(rawItems) ? rawItems : []).filter(Boolean);
   const meta = checkType(type);
   const stock = await work.tx.stock.findFirst({ where: { ...work.where, id: stockId } });
   if (!stock) fail("Stock entry not found");
@@ -116,7 +159,7 @@ const adjustStockEntry = async (work, { stockId, type, items = [], reason, date 
     }
   });
   const refNo = await nextNo(work.tx, work.ctx, "AD");
-  const when = date ? dayjs(date).format("YYYY-MM-DD") : today();
+  const when = pastDay(date);
   // IMEI products going out: units without a named IMEI must be units that have none (checked before the lots change)
   if (meta.direction === "out") {
     const unnamed = new Map();
@@ -134,6 +177,8 @@ const adjustStockEntry = async (work, { stockId, type, items = [], reason, date 
     const product = work.product(lot.productId);
     const named = product?.trackSerial ? { ...product, name: work.pName(product.id) } : null;
     const outRows = named && meta.direction === "out" ? await takeSerials(work.tx, work.ctx, { product: named, serials: i.serials, quantity: r3(i.quantity) }) : null;
+    const other = outRows?.find((r) => r.stockId && r.stockId !== stockId);
+    if (other) fail(`IMEI / serial ${other.serial} came in with another stock entry, not this one`);
     records.push(await postAdjustment(work, { lot, type, quantity: r3(i.quantity), reason, supplierId: stock.supplierId, date: when, refNo }));
     work.recalc(lot.stockSummaryId);
     if (outRows) await markGone(work.tx, outRows, type, refNo, work.ctx, meta.label);
@@ -149,6 +194,7 @@ const updateAdjustment = async (work, id, { type, quantity, reason, date }) => {
   const a = await work.tx.stockAdjustment.findFirst({ where: { ...work.where, id } });
   if (!a) fail("Adjustment not found");
   if (systemReason(a)) fail(systemReason(a));
+  if (date) pastDay(date);
   const newType = type || a.adjustmentType;
   const meta = checkType(newType);
   if (meta.direction !== (a.direction || "out")) fail("A stock-out adjustment cannot become a stock-in one. Delete it and add a new one.");
@@ -188,11 +234,19 @@ const deleteAdjustment = async (work, id) => {
   await work.loadProducts();
   const serialProduct = first && work.product(first.productId)?.trackSerial ? first.productId : null;
   if (serialProduct && a.refNo) {
-    const siblings = await work.tx.stockAdjustment.findMany({ where: { ...work.where, refNo: a.refNo, stockSummaryId: a.stockSummaryId } });
+    // the units of one adjustment may come from lots of several prices: all of this product's rows go together
+    const skus = await work.tx.stockSummary.findMany({ where: { ...work.where, productId: serialProduct }, select: { id: true } });
+    const siblings = await work.tx.stockAdjustment.findMany({ where: { ...work.where, refNo: a.refNo, stockSummaryId: { in: skus.map((s) => s.id) } } });
     const out = (a.direction || "out") === "out";
+    let found = [];
     if (!out) {
-      const gone = await work.tx.serialNumber.count({ where: { ...work.where, adjustmentRef: a.refNo, productId: serialProduct, status: { not: "in_stock" } } });
-      if (gone) fail("Some of the units found in this count were sold since; the count gain can't be removed");
+      // the units this count found (their history says so, also when one was sold and came back since)
+      const events = await work.tx.serialEvent.findMany({ where: { ...work.where, type: "count_gain", refNo: a.refNo, productId: serialProduct, serialId: { not: null } }, select: { serialId: true } });
+      found = await work.tx.serialNumber.findMany({
+        where: { ...work.where, productId: serialProduct, OR: [{ adjustmentRef: a.refNo }, { id: { in: events.map((e) => e.serialId) } }] },
+        select: { id: true, status: true },
+      });
+      if (found.some((r) => r.status !== "in_stock")) fail("Some of the units found in this count were sold since; the count gain can't be removed");
     }
     for (const s of siblings) {
       const [lot] = await work.loadLots([s.stockDetailsId]);
@@ -207,7 +261,7 @@ const deleteAdjustment = async (work, id) => {
       const back = await work.tx.serialNumber.findMany({ where: { ...work.where, adjustmentRef: a.refNo, productId: serialProduct }, select: { id: true, productId: true } });
       await backInStock(work.tx, { ...work.where, adjustmentRef: a.refNo, productId: serialProduct });
       await logEvents(work.tx, work.ctx, back.map((r) => ({ serialId: r.id, productId: r.productId, type: "back_in_stock", refNo: a.refNo, note: "Adjustment deleted" })));
-    } else await work.tx.serialNumber.deleteMany({ where: { ...work.where, adjustmentRef: a.refNo, productId: serialProduct, status: "in_stock" } });
+    } else await work.tx.serialNumber.deleteMany({ where: { ...work.where, id: { in: found.map((r) => r.id) } } });
     return a;
   }
   const [lot] = await work.loadLots([a.stockDetailsId]);
@@ -232,14 +286,14 @@ const returnDefective = async (work, { serials, supplierId, reason, date }) => {
   const { tx, ctx } = work;
   const list = cleanSerials(serials);
   if (!list.length) fail("Scan or choose the defective IMEI(s) to send back");
-  if (supplierId && !(await tx.supplier.findFirst({ where: { ...work.where, id: supplierId }, select: { id: true } }))) fail("Supplier not found");
+  await checkSupplier(work, supplierId);
   const rows = await tx.serialNumber.findMany({ where: { ...work.where, ...byImei({ in: list }) } });
   for (const s of list) {
     const r = rows.find((x) => x.serial === s || x.serial2 === s);
     if (!r) fail(`IMEI / serial ${s} is not in the register`);
     if (r.status !== "defective") fail(`IMEI ${s} is ${STATUS_TEXT[r.status] || r.status}, not defective: only defective units are sent back here`);
   }
-  const when = date ? dayjs(date).format("YYYY-MM-DD") : today();
+  const when = pastDay(date);
   const note = reason ? String(reason).trim().slice(0, 200) : "";
   const events = [];
   let credited = 0;

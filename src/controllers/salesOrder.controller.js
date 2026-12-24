@@ -104,6 +104,9 @@ exports.deliverOrder = async (req, res, next) => {
     if (req.employee?.type === "delivery_man") {
       const o = await prisma.salesOrder.findFirst({ where: { id: req.params.id, storeId: req.storeId }, select: { deliveryManId: true } });
       if (!o || o.deliveryManId !== req.employee.id) throw apiError.forbidden("This order is not assigned to you");
+    } else if (!roleCan(req.role, req.subscription, "settlement", "create") && !roleCan(req.role, req.subscription, "issues", "create")) {
+      // seeing sales outs is not enough: a delivery makes an invoice
+      throw apiError.forbidden("You don't have permission to do this");
     }
     const { lines, collected, paymentMethodId, date } = req.body;
     const invoice = await stockTransaction(ctxOf(req), (work) =>

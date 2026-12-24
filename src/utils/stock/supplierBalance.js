@@ -1,5 +1,5 @@
 const { r2 } = require("../helperFunction");
-const { stockTotalsFrom } = require("./stockEntry");
+const { stockTotalsFrom, returnValue } = require("./stockEntry");
 
 /**
  * Where every supplier and every stock entry stands, worked out in one place. Supplier dues,
@@ -7,7 +7,7 @@ const { stockTotalsFrom } = require("./stockEntry");
  * all read it, so they always show the same numbers.
  *
  *  - A payment saved with a stock entry (stockId) pays that entry; a return to the supplier takes
- *    goods off the entry they came from.
+ *    goods off the entry they came from, with the entry's VAT (it was bought with VAT, so it is credited with VAT).
  *  - A payment against the old due, a supplier's opening advance and anything paid over an entry's
  *    total go into one pot. The pot clears the opening due first, then the oldest open stock
  *    entries (FIFO) – the same way a customer's due collection clears the oldest invoices.
@@ -36,7 +36,7 @@ const supplierBalances = async (client, storeId, opts = {}) => {
   const lots = stockIds.length
     ? await client.stockDetails.findMany({
         where: { storeId, rootStockId: { in: stockIds } },
-        select: { id: true, stockId: true, rootStockId: true, quantity: true, purchasePrice: true, sourceStockDetailsId: true },
+        select: { id: true, stockId: true, rootStockId: true, quantity: true, purchasePrice: true, sourceStockDetailsId: true, entryFactor: true, entryQty: true },
       })
     : [];
   const lotIds = lots.map((l) => l.id);
@@ -76,17 +76,26 @@ const allocate = ({ suppliers, stocks, lots, payments, returns, onlySuppliers })
   const entries = new Map();
   stocks.forEach((s) => {
     const t = stockTotalsFrom({ stock: s, entryLots: lotsOf.get(s.id) || [], payments: [], returns: [] });
-    entries.set(s.id, { subtotal: t.subtotal, vat: t.vat, total: t.total, lines: t.lines, returned: 0, paidWithEntry: 0, paidFromOldDue: 0, left: t.total });
+    entries.set(s.id, { subtotal: t.subtotal, vat: t.vat, total: t.total, lines: t.lines, returned: 0, back: 0, paidWithEntry: 0, paidFromOldDue: 0, left: t.total });
   });
   const sameSupplier = (a, b) => (a || null) === (b || null);
 
+  // added up unrounded and rounded once, so sending a whole entry back takes off exactly its total
+  const valueOf = new Map(); // return → what it takes off the supplier's due
   returns.forEach((a) => {
     const stock = stockById.get(rootOfLot.get(a.stockDetailsId));
     const e = stock && entries.get(stock.id);
-    if (e) e.returned = r2(e.returned + a.amount);
     // a return pays down the entry it came from when it went back to that entry's supplier
-    if (e && sameSupplier(a.supplierId, stock.supplierId)) e.left = r2(e.left - a.amount);
+    const own = !!e && sameSupplier(a.supplierId, stock.supplierId);
+    const value = own ? returnValue(a.amount, stock) : a.amount;
+    valueOf.set(a, value);
+    if (e) e.returned += value;
+    if (own) e.back += value;
     else addPot(a.supplierId, a.amount);
+  });
+  entries.forEach((e) => {
+    e.returned = r2(e.returned);
+    e.left = r2(e.left - e.back);
   });
   payments.forEach((p) => {
     const stock = p.stockId ? stockById.get(p.stockId) : null;
@@ -128,7 +137,7 @@ const allocate = ({ suppliers, stocks, lots, payments, returns, onlySuppliers })
 
     const purchase = r2(own.reduce((a, s) => a + entries.get(s.id).total, 0));
     const paid = r2(payments.filter((p) => p.supplierId === sup.id).reduce((a, p) => a + p.amount, 0));
-    const returned = r2(returns.filter((a) => a.supplierId === sup.id).reduce((a, x) => a + x.amount, 0));
+    const returned = r2(returns.filter((a) => a.supplierId === sup.id).reduce((a, x) => a + valueOf.get(x), 0));
     const due = r2(opening + purchase - returned - paid);
     rows.set(sup.id, { ...sup, opening, purchase, returned, paid, due, advance: due < 0 ? -due : 0, openingLeft, entries: own.length });
   });
@@ -137,7 +146,7 @@ const allocate = ({ suppliers, stocks, lots, payments, returns, onlySuppliers })
   const out = new Map();
   stocks.forEach((s) => {
     if (s.supplierId && !keep(s.supplierId)) return;
-    const { left, ...e } = entries.get(s.id);
+    const { left, back, ...e } = entries.get(s.id);
     const paid = r2(e.paidWithEntry + e.paidFromOldDue);
     // an entry of a supplier never shows less than 0: anything over went to the supplier's pot
     out.set(s.id, { ...e, paid, due: s.supplierId && rows.has(s.supplierId) ? Math.max(0, left) : left });

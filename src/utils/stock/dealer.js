@@ -1,5 +1,5 @@
 const dayjs = require("dayjs");
-const { r2, r3, toDate } = require("../helperFunction");
+const { r2, r3, toDate, pastDay } = require("../helperFunction");
 const { CASH } = require("./constants");
 const { fail, lotAvailable, fefoFifo, allocate, nextNo } = require("./stockWork");
 const { createInvoice } = require("./sales");
@@ -38,17 +38,21 @@ const blockSerialSkus = async (tx, where, skuIds) => {
   }
 };
 
+/** The rows of a list from the app: anything that is not a list, and empty rows, count as none. */
+const rowsOf = (x) => (Array.isArray(x) ? x.filter(Boolean) : []);
+
 const createIssue = async (work, { type, employeeId, date, lines = [], orderIds = [] }) => {
   const { tx, ctx } = work;
   if (!["sr_sale", "delivery"].includes(type)) fail("Select the sales out type");
   const emp = await tx.employee.findFirst({ where: { ...work.where, id: employeeId || "" } });
   if (!emp) fail("Select an employee");
   if (emp.status !== "active") fail(`${emp.name} is inactive`);
+  const day = pastDay(date);
 
   // one line per SKU
   const merged = {};
-  lines
-    .filter((l) => Number(l.quantity) > 0)
+  rowsOf(lines)
+    .filter((l) => r3(l?.quantity) > 0)
     .forEach((l) => {
       merged[l.skuId] = r3((merged[l.skuId] || 0) + Number(l.quantity));
     });
@@ -56,12 +60,13 @@ const createIssue = async (work, { type, employeeId, date, lines = [], orderIds 
   if (!valid.length) fail("Add at least one SKU line");
   await blockSerialSkus(tx, work.where, valid.map((v) => v.skuId));
 
-  // only orders waiting for delivery can go out; a closed / delivered / on-trip order's cycle is over or running
+  // only orders waiting for delivery can go out (also the rest of a delivered order that was raised since);
+  // a closed / delivered / on-trip order's cycle is over or running
   const orders = orderIds.length ? await tx.salesOrder.findMany({ where: { ...work.where, id: { in: orderIds } } }) : [];
   orderIds.forEach((oid) => {
     const o = orders.find((x) => x.id === oid);
     if (!o) fail("Order not found");
-    if (o.status !== "pending" || o.issueId) {
+    if (!["pending", "partial"].includes(o.status) || o.issueId) {
       fail(`Order ${o.orderNo} is ${o.status === "closed" ? "closed by its sales return" : o.status} and cannot go out again`);
     }
   });
@@ -97,7 +102,7 @@ const createIssue = async (work, { type, employeeId, date, lines = [], orderIds 
       issueNo: await nextNo(tx, ctx, "IS"),
       type,
       employeeId,
-      date: toDate(date),
+      date: toDate(day),
       status: "open",
       issuedById: ctx.userId,
       details: { create: details },
@@ -137,7 +142,8 @@ const deliveredStatus = (details) => {
   return allDone ? "delivered" : any ? "partial" : "issued";
 };
 
-const deliverOrder = async (work, orderId, { lines = [], collected = 0, paymentMethodId = CASH, date, viaApp = false, fromSettlement = false }) => {
+/** keep: { invoiceNo, soldById } of the invoice this one replaces (an edited sales return). */
+const deliverOrder = async (work, orderId, { lines = [], collected = 0, paymentMethodId = CASH, date, viaApp = false, fromSettlement = false, keep = null }) => {
   const { tx } = work;
   const o = await tx.salesOrder.findFirst({
     where: { ...work.where, id: orderId },
@@ -170,6 +176,7 @@ const deliverOrder = async (work, orderId, { lines = [], collected = 0, paymentM
       remark: viaApp ? "Delivered via mobile app" : "",
       viaApp,
       fromSettlement,
+      keep,
     });
     for (const l of invLines) {
       l._d.deliveredQuantity = r3(l._d.deliveredQuantity + l.quantity);
@@ -185,7 +192,19 @@ const deliverOrder = async (work, orderId, { lines = [], collected = 0, paymentM
 /* Day-end settlement (sales return)                                   */
 /* ------------------------------------------------------------------ */
 
-const settleIssue = async (work, issueId, { returns = {}, invoices = [], deliveries = [], expenses = [], cashDeposited = 0, date }) => {
+/**
+ * kept: the invoices this sales return had before it was edited ({ invoiceNo, soldById, soldToId, salesOrderId }): the
+ * new invoice of the same order / retailer keeps its number, so the memo the retailer holds stays findable.
+ */
+const settleIssue = async (work, issueId, { returns: rawReturns, invoices: rawInvoices, deliveries: rawDeliveries, expenses: rawExpenses, cashDeposited = 0, date }, kept = []) => {
+  const returns = rawReturns || {};
+  const invoices = rowsOf(rawInvoices);
+  const deliveries = rowsOf(rawDeliveries);
+  const expenses = rowsOf(rawExpenses);
+  const keepFor = (test) => {
+    const i = kept.findIndex(test);
+    return i >= 0 ? kept.splice(i, 1)[0] : null;
+  };
   const { tx, ctx } = work;
   const issue = await work.loadIssue(issueId);
   if (!issue) fail("Issue not found");
@@ -196,7 +215,7 @@ const settleIssue = async (work, issueId, { returns = {}, invoices = [], deliver
   const summary = issueSkuSummary(issue.details);
   const newQty = {};
   invoices.forEach((inv) =>
-    (inv.lines || []).forEach((l) => {
+    rowsOf(inv.lines).forEach((l) => {
       newQty[l.skuId] = r3((newQty[l.skuId] || 0) + (Number(l.quantity) || 0));
     }),
   );
@@ -204,7 +223,7 @@ const settleIssue = async (work, issueId, { returns = {}, invoices = [], deliver
     const o = await tx.salesOrder.findFirst({ where: { ...work.where, id: dv.orderId }, include: { details: true } });
     if (!o) fail("Order not found");
     if (o.issueId !== issueId) fail(`Order ${o.orderNo} is not on this sales out`);
-    (dv.lines || []).forEach((l) => {
+    rowsOf(dv.lines).forEach((l) => {
       const d = o.details.find((x) => x.id === l.orderDetailId);
       if (!d) fail("Order line not found");
       newQty[d.stockSummaryId] = r3((newQty[d.stockSummaryId] || 0) + (Number(l.deliveredQty) || 0));
@@ -219,6 +238,7 @@ const settleIssue = async (work, issueId, { returns = {}, invoices = [], deliver
     if (r3(s.sold + (newQty[s.skuId] || 0) + ret) > s.issued + 0.0005) fail(`${work.pName(s.productId)}: sold + returned is more than issued`);
   });
 
+  if (date) pastDay(date, { min: issue.date, minText: "The sales return can't be dated before the sales out" });
   const when = date ? dayjs(date) : dayjs();
 
   // 1) sales
@@ -228,15 +248,16 @@ const settleIssue = async (work, issueId, { returns = {}, invoices = [], deliver
       soldToId: inv.customerId || null,
       srId: issue.employeeId,
       issueId,
-      lines: (inv.lines || []).filter((l) => Number(l.quantity) > 0),
+      lines: rowsOf(inv.lines).filter((l) => Number(l.quantity) > 0),
       payments: Number(inv.paid) > 0 ? [{ paymentMethodId: inv.paymentMethodId || CASH, amount: Number(inv.paid) }] : [],
       soldDate: when.toISOString(),
       remark: inv.customerId ? "" : "Consolidated SR sale",
       fromSettlement: true, // an edit / delete of this sales return finds what it created
+      keep: keepFor((k) => !k.salesOrderId && (k.soldToId || null) === (inv.customerId || null)),
     });
   }
   for (const dv of deliveries) {
-    await deliverOrder(work, dv.orderId, { ...dv, date: when.toISOString(), viaApp: false, fromSettlement: true });
+    await deliverOrder(work, dv.orderId, { ...dv, date: when.toISOString(), viaApp: false, fromSettlement: true, keep: keepFor((k) => k.salesOrderId === dv.orderId) });
   }
   // the sales return ends every order on this trip: what was not delivered is not delivered later
   await tx.salesOrder.updateMany({
@@ -300,7 +321,9 @@ const settleIssue = async (work, issueId, { returns = {}, invoices = [], deliver
   const totalSales = r2(invs.reduce((a, i) => a + i.totalAmount, 0));
   const cashCollected = r2(invs.reduce((a, i) => a + i.payments.filter((p) => p.issueId === issueId).reduce((x, p) => x + p.amount, 0), 0));
   const totalExpense = r2(exp.reduce((a, e) => a + e.amount, 0));
+  // negative only when the trip spent more than it collected: the shop's cash paid the rest
   const deposited = r2(cashDeposited);
+  if (deposited < Math.min(0, r2(cashCollected - totalExpense)) - 0.005) fail("The cash deposited can't be less than 0");
   await work.updateIssue(issue, {
     totalSales,
     cashCollected,
@@ -339,9 +362,14 @@ const unsettleIssue = async (work, issueId, { checkStock = true } = {}) => {
 
   // checks first, so nothing changes when the undo is not possible
   for (const inv of invs) {
-    if (inv.returnedAmount > 0) fail(`${inv.invoiceNo} already has a customer return, so this sales return can't change`);
+    if (inv.returnedAmount > 0 || inv.details.some((d) => d.returnedQuantity > 0)) fail(`${inv.invoiceNo} already has a customer return, so this sales return can't change`);
     if (inv.payments.some((p) => p.issueId !== issueId)) fail(`${inv.invoiceNo} has a payment received later, so this sales return can't change`);
+    const plan = await tx.installmentPlan.findFirst({ where: { ...work.where, salesInvoiceId: inv.id, status: { not: "cancelled" } }, select: { planNo: true } });
+    if (plan) fail(`${inv.invoiceNo} is paid by installments (${plan.planNo}), so this sales return can't change`);
     const o = inv.salesOrderId ? await getOrder(inv.salesOrderId) : null;
+    // without its order the delivery can't be put back, and its goods would be charged to the staff member
+    if (inv.salesOrderId && !o) fail(`The order of ${inv.invoiceNo} was deleted, so this sales return can't change. Make a customer return instead.`);
+    if (o?.status === "cancelled") fail(`Order ${o.orderNo} is cancelled, so this sales return can't change. Make a customer return instead.`);
     if (o && (o.issueHistory || []).at(-1) !== issueId) {
       const other = await tx.productIssue.findFirst({ where: { id: o.issueHistory.at(-1) }, select: { issueNo: true } });
       fail(`Order ${o.orderNo} is now on sales out ${other?.issueNo || ""}, so this sales return can't change`);
@@ -463,8 +491,13 @@ const updateSettlement = async (work, issueId, payload) => {
   const issue = await work.loadIssue(issueId);
   if (!issue) fail("Sales out not found");
   const { settledAt, settledById } = issue;
+  const kept = await work.tx.salesInvoice.findMany({
+    where: { ...work.where, issueId, fromSettlement: true },
+    select: { invoiceNo: true, soldById: true, soldToId: true, salesOrderId: true },
+    orderBy: { invoiceNo: "asc" },
+  });
   await unsettleIssue(work, issueId, { checkStock: false });
-  await settleIssue(work, issueId, { ...payload, date: settledAt });
+  await settleIssue(work, issueId, { ...payload, date: settledAt }, kept);
   // returned stock that was sold since can't be taken back
   issue.details.forEach((d) => {
     const lot = work.lot(d.stockDetailsId);
@@ -531,27 +564,40 @@ const deleteIssue = async (work, issueId) => {
 /* Sales order                                                         */
 /* ------------------------------------------------------------------ */
 
-const orderLineFromSku = (sku, l, tenant) => ({
-  ...tenant,
-  productId: sku.productId,
-  stockSummaryId: sku.id,
-  skuPrice: sku.sellingPrice,
-  unitPrice: r2(l.unitPrice ?? sku.sellingPrice),
-  quantity: r3(l.quantity),
-  deliveredQuantity: 0,
-});
+const orderLineFromSku = (sku, l, tenant) => {
+  if (l.unitPrice != null && !(Number(l.unitPrice) >= 0)) fail("Price can't be negative");
+  return {
+    ...tenant,
+    productId: sku.productId,
+    stockSummaryId: sku.id,
+    skuPrice: sku.sellingPrice,
+    unitPrice: r2(l.unitPrice ?? sku.sellingPrice),
+    quantity: r3(l.quantity),
+    deliveredQuantity: 0,
+  };
+};
+
+/** An order's date and time (now when none is given). */
+const orderTime = (d) => {
+  const x = dayjs(d || undefined);
+  if (!x.isValid() || x.year() < 2000) fail("Select a valid date");
+  return x.toISOString();
+};
 
 /** Save an order. Stock does not change. Sync is idempotent with clientRefId. */
 const createOrder = async (tx, ctx, { customerId, srId, orderDate, lines = [], remark, clientRefId }) => {
   const where = { storeId: ctx.storeId };
   const tenant = { storeId: ctx.storeId, companyId: ctx.companyId };
-  if (clientRefId) {
+  let refId = clientRefId || null;
+  if (refId) {
     const dup = await tx.salesOrder.findFirst({ where: { ...where, clientRefId }, include: { details: true } });
-    if (dup) return dup; // idempotent sync
+    // idempotent sync; the same ref from another SR is another order
+    if (dup && (!srId || dup.srId === srId)) return dup;
+    if (dup) refId = null;
   }
   if (!customerId || !(await tx.customer.findFirst({ where: { ...where, id: customerId }, select: { id: true } }))) fail("Select a retailer");
   if (!srId || !(await tx.employee.findFirst({ where: { ...where, id: srId, type: "sr" }, select: { id: true } }))) fail("Select an SR");
-  const valid = lines.filter((l) => Number(l.quantity) > 0);
+  const valid = rowsOf(lines).filter((l) => r3(l.quantity) > 0);
   if (!valid.length) fail("Add at least one product");
   const skus = await tx.stockSummary.findMany({ where: { ...where, id: { in: valid.map((l) => l.skuId) } } });
   await blockSerialSkus(tx, where, skus.map((s) => s.id));
@@ -564,10 +610,10 @@ const createOrder = async (tx, ctx, { customerId, srId, orderDate, lines = [], r
     data: {
       ...tenant,
       orderNo: await nextNo(tx, ctx, "SO"),
-      clientRefId: clientRefId || null,
+      clientRefId: refId,
       customerId,
       srId,
-      orderDate: dayjs(orderDate || undefined).toISOString(),
+      orderDate: orderTime(orderDate),
       status: "pending",
       remark: remark || "",
       totalAmount: r2(details.reduce((a, d) => a + d.quantity * d.unitPrice, 0)),
@@ -596,11 +642,13 @@ const updateOrder = async (tx, ctx, orderId, { customerId, srId, orderDate, line
   const o = await tx.salesOrder.findFirst({ where: { ...where, id: orderId }, include: { details: true } });
   if (!o) fail("Order not found");
   if (!customerId) fail("Select a retailer");
-  const valid = lines.filter((l) => Number(l.quantity) > 0);
+  const valid = rowsOf(lines).filter((l) => r3(l.quantity) > 0);
+  if (valid.some((l) => l.unitPrice != null && !(Number(l.unitPrice) >= 0))) fail("Price can't be negative");
   if (!valid.length) fail("Add at least one product");
   const anyDelivered = o.details.some((d) => d.deliveredQuantity > 0);
   if (anyDelivered && (customerId !== o.customerId || srId !== o.srId)) fail("Retailer and SR cannot change after a delivery");
   if (customerId !== o.customerId && !(await tx.customer.findFirst({ where: { ...where, id: customerId }, select: { id: true } }))) fail("Select a retailer");
+  if (srId !== o.srId && !(srId && (await tx.employee.findFirst({ where: { ...where, id: srId, type: "sr" }, select: { id: true } })))) fail("Select an SR");
 
   const products = await tx.product.findMany({ where, select: { id: true, name: true } });
   const pName = (id) => products.find((p) => p.id === id)?.name || "Product";
@@ -644,7 +692,7 @@ const updateOrder = async (tx, ctx, orderId, { customerId, srId, orderDate, line
     totalAmount: r2(details.reduce((a, d) => a + d.quantity * d.unitPrice, 0)),
     updatedById: ctx.userId,
   };
-  if (orderDate) data.orderDate = dayjs(orderDate).toISOString();
+  if (orderDate) data.orderDate = orderTime(orderDate);
 
   const allDone = details.every((d) => d.deliveredQuantity >= d.quantity - 0.0005);
   if (o.status === "closed") {

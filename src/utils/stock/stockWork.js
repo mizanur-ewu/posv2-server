@@ -84,8 +84,10 @@ const ISSUE_DETAIL_FIELDS = ["issuedQuantity", "soldQuantity", "returnedQuantity
 const DATE_FIELDS = new Set(["expiryDate", "date"]);
 
 const pick = (obj, fields) => Object.fromEntries(fields.map((f) => [f, obj[f] ?? null]));
-const same = (a, b) => {
-  if (typeof a === "number" || typeof b === "number") return Math.abs((Number(a) || 0) - (Number(b) || 0)) < 0.0005;
+// quantities have 3 decimals, a lot's price per unit has 6 (145 per dozen): a small price change must be saved too
+const PRICE_FIELDS = new Set(["purchasePrice", "sellingPrice"]);
+const same = (a, b, field) => {
+  if (typeof a === "number" || typeof b === "number") return Math.abs((Number(a) || 0) - (Number(b) || 0)) < (PRICE_FIELDS.has(field) ? 0.0000005 : 0.0005);
   return (a ?? null) === (b ?? null);
 };
 
@@ -212,7 +214,8 @@ class StockWork {
     let sku = [...this.skus.values()].find(known);
     if (!sku) {
       const found = await this.tx.stockSummary.findFirst({
-        where: { ...this.where, productId, discountId: null, sellingPrice: price },
+        // as text: a JS number such as 99.99 does not equal the exact Decimal in the database, and a second SKU was made
+        where: { ...this.where, productId, discountId: null, sellingPrice: price.toFixed(2) },
         select: { id: true },
       });
       if (found) {
@@ -305,7 +308,8 @@ class StockWork {
   }
 
   /* ---------------- write ---------------- */
-  async flush() {
+  /** allowNegative: only for a dry run whose changes are thrown away (a sales return opened to be corrected). */
+  async flush({ allowNegative = false } = {}) {
     const touched = new Set(this.dirtySkus);
 
     for (const [id, lot] of this.lots) {
@@ -313,10 +317,10 @@ class StockWork {
       const orig = this.lotOrig.get(id);
       const data = {};
       LOT_FIELDS.forEach((f) => {
-        if (!same(orig[f], lot[f])) data[f] = DATE_FIELDS.has(f) ? toDate(lot[f]) : lot[f];
+        if (!same(orig[f], lot[f], f)) data[f] = DATE_FIELDS.has(f) ? toDate(lot[f]) : lot[f];
       });
       if (!Object.keys(data).length) continue;
-      if (lotAvailable(lot) < -0.0005) {
+      if (!allowNegative && lotAvailable(lot) < -0.0005) {
         fail(`${this.pName(lot.productId)}: lot #${lot.seq} would go below zero stock`);
       }
       await this.tx.stockDetails.update({ where: { id }, data });

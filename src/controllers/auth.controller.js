@@ -11,6 +11,7 @@ const { getPlatformSettings, createShop, saveShopLogo, audit, billingOf } = requ
 const { imageFromBody } = require("../utils/uploads");
 const { queueSms } = require("../services/sms/sms");
 const { ownerShops, ownerLoginRow } = require("../utils/owners");
+const { storeTransaction } = require("../utils/storeTransaction");
 const { r2 } = require("../utils/helperFunction");
 
 /** Find a shop user by email (has "@") or by phone (digits; +880 / 880 match the local 01… form). */
@@ -76,7 +77,9 @@ exports.login = async (req, res, next) => {
         const contact = contactLine(settings);
         throw apiError.forbidden(`This shop is suspended${store.suspendReason ? `: ${store.suspendReason}` : ""}.${contact ? ` Contact ${settings.brandName} at ${contact}.` : ""}`);
       }
-      if (employee && employee.status !== "active") throw apiError.unauthorized("This SR is inactive. Ask your manager to activate the SR.");
+      // an owner / admin who is also on the delivery list is never locked out by it
+      const admin = user.isOwner || !!(employee && (await prisma.role.findUnique({ where: { id: user.roleId }, select: { system: true } }))?.system);
+      if (employee && employee.status !== "active" && !admin) throw apiError.unauthorized("This SR is inactive. Ask your manager to activate the SR.");
 
       const updated = await prisma.user.update({ where: { id: user.id }, data: { lastLoginAt: dayjs().toISOString() } });
       logger.info(`Login successful: ${user.email || user.phone}`);
@@ -131,6 +134,8 @@ exports.signup = async (req, res, next) => {
     const { businessName, ownerName, phone, email, password, modules, address, shopType, district, thana } = req.body;
     if (!String(businessName || "").trim()) throw apiError.badRequest("Enter your shop or business name");
     if (!phone) throw apiError.badRequest("Enter your mobile number");
+    // they sign in with it: a number nobody can type later would lock them out of their own shop
+    if (normPhone(phone).length < 10) throw apiError.badRequest("Enter a valid mobile number");
     const logo = imageFromBody(req.body.logo, "logo") || null; // checked before the shop is made
 
     // the plan that gives what they picked (shop / dealer / both); the default sign-up plan when none does
@@ -182,12 +187,13 @@ exports.forgotPassword = async (req, res, next) => {
     const user = await prisma.user.findUnique({ where: { phoneKey: phone } });
     if (!user || user.status !== "active") return res.status(200).json({ status: "success", message: SAME_ANSWER, data: {} });
 
-    const recent = await prisma.passwordReset.count({ where: { userId: user.id, createdAt: { gte: dayjs().subtract(1, "hour").toDate() } } });
-    if (recent >= 3) throw apiError.badRequest("Too many codes asked for. Try again in an hour or ask your admin.");
-
     const code = String(crypto.randomInt(100000, 1000000));
-    await prisma.passwordReset.create({
-      data: { userId: user.id, codeHash: await bcrypt.hash(code, 8), expiresAt: dayjs().add(RESET_MINUTES, "minute").toDate() },
+    const codeHash = await bcrypt.hash(code, 8);
+    // counted and saved under one lock per person, so many requests at once can't pass the limit
+    await storeTransaction(`reset:${user.id}`, async (tx) => {
+      const recent = await tx.passwordReset.count({ where: { userId: user.id, createdAt: { gte: dayjs().subtract(1, "hour").toDate() } } });
+      if (recent >= 3) throw apiError.badRequest("Too many codes asked for. Try again in an hour or ask your admin.");
+      await tx.passwordReset.create({ data: { userId: user.id, codeHash, expiresAt: dayjs().add(RESET_MINUTES, "minute").toDate() } });
     });
     const s = await getPlatformSettings();
     await queueSms({ storeId: user.storeId, to: user.phone, type: "otp", message: `${s.brandName}: your code to set a new password is ${code}. It works for ${RESET_MINUTES} minutes. Don't share it.` });
@@ -211,12 +217,12 @@ exports.resetPassword = async (req, res, next) => {
     if (!user) throw wrong();
     const reset = await prisma.passwordReset.findFirst({ where: { userId: user.id, usedAt: null }, orderBy: { createdAt: "desc" } });
     if (!reset || dayjs(reset.expiresAt).isBefore(dayjs()) || reset.attempts >= RESET_ATTEMPTS) throw wrong();
-    if (!(await bcrypt.compare(String(code || "").trim(), reset.codeHash))) {
-      await prisma.passwordReset.update({ where: { id: reset.id }, data: { attempts: { increment: 1 } } });
-      throw wrong();
-    }
+    // the try is counted before the code is compared, so many guesses at once still get only five
+    const { count } = await prisma.passwordReset.updateMany({ where: { id: reset.id, usedAt: null, attempts: { lt: RESET_ATTEMPTS } }, data: { attempts: { increment: 1 } } });
+    if (!count || !(await bcrypt.compare(String(code || "").trim(), reset.codeHash))) throw wrong();
     await prisma.$transaction([
-      prisma.passwordReset.update({ where: { id: reset.id }, data: { usedAt: new Date() } }),
+      // every code of this person ends with it, also older ones that were never used
+      prisma.passwordReset.updateMany({ where: { userId: user.id, usedAt: null }, data: { usedAt: new Date() } }),
       prisma.user.update({ where: { id: user.id }, data: { password: await bcrypt.hash(String(password), 10), passwordChangedAt: dayjs().toISOString() } }),
     ]);
     logger.info(`Password reset by SMS code for user ${user.id}`);
@@ -245,7 +251,8 @@ exports.changePassword = async (req, res, next) => {
       data: { password: await bcrypt.hash(String(newPassword), 10), passwordChangedAt: dayjs().toISOString() },
     });
     logger.info(`Password changed successfully for userId: ${user.id}`);
-    return res.status(200).json({ status: "success", message: "Password changed successfully", data: null });
+    // sessions from before the change end; this one goes on with a new token
+    return res.status(200).json({ status: "success", message: "Password changed successfully", data: req.impersonator ? null : { accessToken: signShopToken(req.user) } });
   } catch (error) {
     logger.error(`Change password error: ${error.message}`);
     next(error);
@@ -310,7 +317,9 @@ exports.switchShop = async (req, res, next) => {
     }
     const user = await prisma.user.findUnique({ where: { id: shop.userId } });
     // a platform person who opened the owner's shop stays in that (short) session
-    const token = req.impersonator ? signShopToken(user, { imp: req.impersonator.id, impName: req.impersonator.name }, "4h") : signShopToken(user);
+    // (it ends when it would have ended, not 4 hours from each switch)
+    const left = req.impersonator ? Math.max(60, Math.round(req.impersonator.exp - Date.now() / 1000)) : 0;
+    const token = req.impersonator ? signShopToken(user, { imp: req.impersonator.id, impName: req.impersonator.name }, left) : signShopToken(user);
     return res.status(200).json({ status: "success", message: `Opened ${shop.store.name}`, data: { accessToken: token, shop: { id: shop.store.id, name: shop.store.name, code: shop.store.code } } });
   } catch (error) {
     logger.error(`Switch shop error: ${error.message}`);
@@ -329,7 +338,7 @@ exports.getDemoAccounts = async (req, res, next) => {
       return res.status(200).json({ status: "success", data: [] });
     }
     const [platform, users] = await Promise.all([
-      prisma.platformUser.findMany({ where: { isDemo: true }, orderBy: { createdAt: "asc" } }),
+      prisma.platformUser.findMany({ where: { isDemo: true }, orderBy: { createdAt: "asc" } }), // development only, like the whole list
       prisma.user.findMany({ where: { isDemo: true }, orderBy: { createdAt: "asc" }, include: { role: { select: { name: true } } } }),
     ]);
     const accounts = [];
@@ -358,4 +367,5 @@ exports.getDemoAccounts = async (req, res, next) => {
 
 module.exports.findByLogin = findByLogin;
 module.exports.signShopToken = signShopToken;
+module.exports.signPlatformToken = signPlatformToken;
 module.exports.safePlatformUser = safePlatformUser;

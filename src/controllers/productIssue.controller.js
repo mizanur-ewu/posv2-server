@@ -126,7 +126,8 @@ exports.getSettlementDraft = async (req, res, next) => {
       const prior = await settlementEntries(tx, await loadLookups(tx, req.storeId), issue);
       const work = new StockWork(tx, ctx);
       await unsettleIssue(work, id, { checkStock: false });
-      await work.flush();
+      // returned stock sold since makes a lot look short here: the edit itself checks that on save
+      await work.flush({ allowNegative: true });
       return { issue: await issueView(tx, req.storeId, id, { full: true }), prior };
     });
     return res.status(200).json({ status: "success", data });

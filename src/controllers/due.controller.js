@@ -4,9 +4,16 @@ const { logger } = require("../utils/logger");
 const { prisma } = require("../config/db");
 const apiError = require("../utils/apiError");
 const { shopEvent, queueSms, shopSmsSettings, fill } = require("../services/sms/sms");
-const { r2, toDate, tenant, ctxOf, indexBy } = require("../utils/helperFunction");
+const { r2, toDate, tenant, ctxOf, indexBy, pastDay } = require("../utils/helperFunction");
 const { storeTransaction } = require("../utils/storeTransaction");
 const { receivePayment } = require("../utils/stock/sales");
+
+/** Rows added up per key, in one pass (a shop with 5,000 customers and 5,000 dues must not go through all of them 5,000 times). */
+const sumByKey = (rows, key, field) => {
+  const m = new Map();
+  rows.forEach((x) => m.set(x[key], (m.get(x[key]) || 0) + (x[field] || 0)));
+  return m;
+};
 
 /**
  * Who can owe money besides customers:
@@ -48,8 +55,9 @@ const staffLedgers = async (client, storeId) => {
     ledgers.get(key).push(line);
   };
 
+  const shortOf = sumByKey(shortages, "issueId", "amount");
   issues.forEach((i) => {
-    const shortage = r2(shortages.filter((a) => a.issueId === i.id).reduce((a, x) => a + (x.amount || 0), 0));
+    const shortage = r2(shortOf.get(i.id) || 0);
     const cash = r2(-(i.cashShortExcess || 0)); // + short, - excess
     const amount = r2(shortage + cash);
     if (!amount && !shortage && !cash) return;
@@ -119,9 +127,14 @@ exports.getDues = async (req, res, next) => {
     const R = indexBy(routes);
     const A = indexBy(areas);
 
+    const invsOf = new Map();
+    invoices.forEach((i) => {
+      if (!invsOf.has(i.soldToId)) invsOf.set(i.soldToId, []);
+      invsOf.get(i.soldToId).push(i);
+    });
     const customerDues = customers
       .map((c) => {
-        const invs = invoices.filter((i) => i.soldToId === c.id);
+        const invs = invsOf.get(c.id) || [];
         return {
           key: `cus:${c.id}`,
           group: "customer",
@@ -148,7 +161,7 @@ exports.getDues = async (req, res, next) => {
         const lines = ledgers.get(p.key) || [];
         return { ...p, group: "staff", lines, ...staffBalance(lines) };
       })
-      .filter((x) => x.due > 0);
+      .filter((x) => x.due > 0 || x.due < 0);
 
     const data = [...customerDues, ...staff].sort((a, b) => b.due - a.due);
     return res.status(200).json({ status: "success", data });
@@ -169,21 +182,27 @@ exports.getStaffParties = async (req, res, next) => {
   }
 };
 
-/** Add a due by hand for a staff member (advance, cash taken, damage…). */
+/**
+ * Add a due by hand for a staff member (advance, cash taken, damage…).
+ * paymentMethodId (optional): money was given from this method, so it goes out in the cash book and day close.
+ * Without it no money moved (damage, a phone lost …).
+ */
 exports.addStaffDue = async (req, res, next) => {
   try {
-    const { partyKey, amount, date, remark } = req.body;
+    const { partyKey, amount, date, remark, paymentMethodId } = req.body;
     const parties = await staffParties(prisma, req.storeId);
     if (!parties.some((p) => p.key === partyKey)) throw apiError.badRequest("Select who owes this");
     if (!(Number(amount) > 0)) throw apiError.badRequest("Enter an amount");
     if (!String(remark || "").trim()) throw apiError.badRequest("Write what this due is for");
+    if (paymentMethodId && !(await prisma.paymentMethod.findUnique({ where: { id: String(paymentMethodId) } }))) throw apiError.badRequest("Select a payment method");
     const due = await prisma.staffDue.create({
       data: {
         ...tenant(req),
         partyKey,
         kind: "charge",
         amount: r2(amount),
-        date: toDate(date || dayjs()),
+        paymentMethodId: paymentMethodId || null,
+        date: toDate(pastDay(date)),
         remark: String(remark).trim(),
         createdById: req.user.id,
       },
@@ -254,7 +273,7 @@ exports.collectDue = async (req, res, next) => {
           kind: "payment",
           amount: amt,
           paymentMethodId,
-          date: toDate(date || dayjs()),
+          date: toDate(pastDay(date)),
           remark: remark || null,
           createdById: req.user.id,
         },

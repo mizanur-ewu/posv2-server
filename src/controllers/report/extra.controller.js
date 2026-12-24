@@ -4,9 +4,10 @@ const { prisma } = require("../../config/db");
 const apiError = require("../../utils/apiError");
 const { r2, r3, ymd, today, toDate, indexBy } = require("../../utils/helperFunction");
 const { lotAvailable } = require("../../utils/stock/stockWork");
-const { stockTotalsFrom, splitOutQty, stockChecks, stockDeleteBlockReason } = require("../../utils/stock/stockEntry");
+const { stockTotalsFrom, splitOutQty, lineValue, returnValue, stockChecks, stockDeleteBlockReason } = require("../../utils/stock/stockEntry");
 const { loadLookups, lineRevenues } = require("../../utils/viewHelper");
 const { supplierBalances } = require("../../utils/stock/supplierBalance");
+const { salesWithLines, soldSums, lastSoldAt } = require("../../utils/salesRows");
 
 /**
  * Statements, stock movement, sales breakdown, dead stock, purchases and VAT.
@@ -186,7 +187,7 @@ exports.getSupplierLedger = async (req, res, next) => {
       prisma.supplierPayment.findMany({ where: { storeId, supplierId } }),
       prisma.stockAdjustment.findMany({ where: { storeId, adjustmentType: "supplier_return", supplierId } }),
       prisma.paymentMethod.findMany(),
-      prisma.stock.findMany({ where: { storeId }, select: { id: true, code: true } }),
+      prisma.stock.findMany({ where: { storeId }, select: { id: true, code: true, supplierId: true, vatPercent: true } }),
     ]);
     const M = indexBy(methods);
     const ST = indexBy(allStocks);
@@ -255,11 +256,13 @@ exports.getSupplierLedger = async (req, res, next) => {
       const k = `ret:${a.refNo || a.id}`;
       const lot = RL.get(a.stockDetailsId);
       ret[k] ||= { key: k, type: "supplier_return", date: a.date, time: a.createdAt, order: 1, ref: a.refNo, stockCode: ST.get(lot?.rootStockId)?.code || null, products: [], remark: a.reason || null, debit: 0, credit: 0 };
-      ret[k].debit += a.amount;
+      // with the entry's VAT when it goes back to the entry's own supplier, as in supplierBalances
+      const entry = ST.get(lot?.rootStockId);
+      ret[k].debit += entry?.supplierId === supplierId ? returnValue(a.amount, entry) : a.amount;
       const name = L.pName(lot?.productId);
       if (!ret[k].products.includes(name)) ret[k].products.push(name);
     });
-    events.push(...Object.values(ret));
+    events.push(...Object.values(ret).map((e) => ({ ...e, debit: r2(e.debit) })));
     payments.forEach((p) => {
       events.push({
         key: `pay:${p.id}`,
@@ -320,21 +323,14 @@ exports.getStockMovement = async (req, res, next) => {
     const P = periodOf(req);
     const storeId = req.storeId;
     const where = { storeId };
-    const [L, lots, stocks, sold, returned, adjustments] = await Promise.all([
+    const [L, lots, stocks, sums, adjustments] = await Promise.all([
       loadLookups(prisma, storeId),
       prisma.stockDetails.findMany({
         where,
         select: { id: true, productId: true, stockId: true, rootStockId: true, quantity: true, soldQuantity: true, adjustQuantity: true, issuedQuantity: true, purchasePrice: true, date: true },
       }),
       prisma.stock.findMany({ where, select: { id: true, date: true } }),
-      prisma.invoiceDetails.findMany({
-        where: { ...where, invoice: { soldDate: { lte: P.lte } } },
-        select: { productId: true, salesQuantity: true, purchasePrice: true, invoice: { select: { soldDate: true } } },
-      }),
-      prisma.salesReturnDetails.findMany({
-        where: { ...where, salesReturn: { returnDate: { lte: P.lte } } },
-        select: { productId: true, stockDetailsId: true, returnQuantity: true, salesReturn: { select: { returnDate: true } } },
-      }),
+      soldSums(storeId, { from: P.gte, lte: P.lte }), // units sold and returned, added up by the database
       prisma.stockAdjustment.findMany({ where: { ...where, date: { lte: P.dTo } }, select: { stockDetailsId: true, adjustmentType: true, direction: true, quantity: true, date: true } }),
     ]);
     const LOT = indexBy(lots);
@@ -358,22 +354,24 @@ exports.getStockMovement = async (req, res, next) => {
         inValue: 0,
         outValue: 0,
       });
-    const add = (pid, day, field, q, cost, dir) => {
-      if (!pid || !day || day > P.to || !q) return;
+    const post = (pid, before, field, q, value, dir) => {
       const m = row(pid);
-      if (day < P.from) {
+      if (before) {
         m.opening += dir * q;
-        m.openingValue += dir * q * cost;
+        m.openingValue += dir * value;
         return;
       }
       m[field] += q;
-      if (dir > 0) m.inValue += q * cost;
-      else m.outValue += q * cost;
+      if (dir > 0) m.inValue += value;
+      else m.outValue += value;
+    };
+    const add = (pid, day, field, q, cost, dir) => {
+      if (!pid || !day || day > P.to || !q) return;
+      post(pid, day < P.from, field, q, q * cost, dir);
     };
 
     lots.forEach((l) => add(l.productId, stockDate.get(l.rootStockId || l.stockId) || l.date, "received", l.quantity, l.purchasePrice, 1));
-    sold.forEach((d) => add(d.productId, ymd(d.invoice.soldDate), "sold", d.salesQuantity, d.purchasePrice, -1));
-    returned.forEach((d) => add(d.productId, ymd(d.salesReturn.returnDate), "customerReturn", d.returnQuantity, LOT.get(d.stockDetailsId)?.purchasePrice || 0, 1));
+    sums.forEach((x) => post(x.productId, x.before, x.kind, x.qty, x.value, x.kind === "sold" ? -1 : 1));
     adjustments.forEach((a) => {
       const lot = LOT.get(a.stockDetailsId);
       if (!lot) return;
@@ -473,9 +471,7 @@ exports.getSalesBy = async (req, res, next) => {
   try {
     const P = periodOf(req);
     const group = GROUPS.includes(req.query.group) ? req.query.group : "product";
-    const where = { storeId: req.storeId, soldDate: { gte: P.gte, lte: P.lte } };
-    if (req.query.channel) where.channel = String(req.query.channel);
-    const [L, invoices] = await Promise.all([loadLookups(prisma, req.storeId), prisma.salesInvoice.findMany({ where, include: { details: true } })]);
+    const [L, invoices] = await Promise.all([loadLookups(prisma, req.storeId), salesWithLines(req.storeId, P, { channel: req.query.channel })]);
 
     const keyOf = (inv, d) => {
       if (group === "product") return d.productId;
@@ -499,21 +495,20 @@ exports.getSalesBy = async (req, res, next) => {
     const m = {};
     invoices.forEach((inv) => {
       const lineSum = inv.details.reduce((a, d) => a + d.total, 0);
-      const billDisc = inv.totalDiscount - inv.details.reduce((a, d) => a + d.discountAmount, 0);
       const revs = lineRevenues(inv); // net per line, adding up to the invoice exactly (same as the Profit report)
       inv.details.forEach((d, idx) => {
         const k = keyOf(inv, d);
-        const g = (m[k] ||= { key: k, soldQty: 0, returnedQty: 0, gross: 0, discount: 0, roundOff: 0, net: 0, cost: 0, invoiceIds: new Set(), productIds: new Set() });
+        const g = (m[k] ||= { key: k, soldQty: 0, returnedQty: 0, gross: 0, roundOff: 0, extraCharge: 0, net: 0, cost: 0, invoiceIds: new Set(), productIds: new Set() });
         const netQty = d.salesQuantity - d.returnedQuantity;
         const ratio = d.salesQuantity ? netQty / d.salesQuantity : 0;
-        const billShare = lineSum ? (billDisc * d.total) / lineSum : 0;
         // the paisa a POS bill drops to whole taka come off net too, but are not a discount given
         const roundShare = lineSum ? ((inv.roundOff || 0) * d.total) / lineSum : 0;
         g.soldQty += d.salesQuantity;
         g.returnedQty += d.returnedQuantity;
         g.gross += (d.total + d.discountAmount) * ratio; // the line's own gross (exact also for lines sold in another unit)
-        g.discount += (d.discountAmount + billShare - roundShare) * ratio;
         g.roundOff += roundShare * ratio;
+        // installment charge and late fees are on top of the goods: their own figure, not a discount below zero
+        g.extraCharge += (lineSum ? ((inv.extraCharge || 0) * d.total) / lineSum : 0) * ratio;
         g.net += revs[idx];
         g.cost += netQty * d.purchasePrice;
         g.invoiceIds.add(inv.id);
@@ -533,8 +528,9 @@ exports.getSalesBy = async (req, res, next) => {
           returnedQty: r3(g.returnedQty),
           qty: r3(g.soldQty - g.returnedQty),
           gross: r2(g.gross),
-          discount: r2(g.gross - g.roundOff - g.net), // = line + bill discounts (the paisa of rounding land here)
+          discount: r2(g.gross + g.extraCharge - g.roundOff - g.net), // = line + bill discounts (the paisa of rounding land here)
           roundOff: r2(g.roundOff),
+          extraCharge: r2(g.extraCharge),
           net,
           cost,
           profit,
@@ -545,7 +541,7 @@ exports.getSalesBy = async (req, res, next) => {
       })
       .sort((a, b) => b.net - a.net);
     const sumK = (k) => r2(rows.reduce((a, x) => a + x[k], 0));
-    const totals = { gross: sumK("gross"), discount: sumK("discount"), roundOff: sumK("roundOff"), net: sumK("net"), cost: sumK("cost"), profit: sumK("profit"), invoices: invoices.length };
+    const totals = { gross: sumK("gross"), discount: sumK("discount"), roundOff: sumK("roundOff"), extraCharge: sumK("extraCharge"), net: sumK("net"), cost: sumK("cost"), profit: sumK("profit"), invoices: invoices.length };
     totals.margin = totals.net ? r2((totals.profit / totals.net) * 100) : 0;
     return ok(res, { from: P.from, to: P.to, group, rows, totals });
   } catch (error) {
@@ -567,24 +563,17 @@ exports.getDeadStock = async (req, res, next) => {
     const days = Math.max(1, Math.min(3650, Number(req.query.days) || 60));
     const storeId = req.storeId;
     const where = { storeId };
-    const [L, lots, stocks, sales] = await Promise.all([
+    const [L, lots, stocks, soldAt] = await Promise.all([
       loadLookups(prisma, storeId),
       prisma.stockDetails.findMany({
         where,
         select: { id: true, productId: true, stockSummaryId: true, stockId: true, rootStockId: true, quantity: true, soldQuantity: true, adjustQuantity: true, issuedQuantity: true, purchasePrice: true, date: true },
       }),
       prisma.stock.findMany({ where, select: { id: true, date: true } }),
-      prisma.invoiceDetails.findMany({ where, select: { productId: true, salesQuantity: true, returnedQuantity: true, invoice: { select: { soldDate: true } } } }),
+      lastSoldAt(storeId),
     ]);
     const stockDate = new Map(stocks.map((s) => [s.id, s.date]));
     const todayD = dayjs().startOf("day");
-
-    const lastSale = {};
-    sales.forEach((d) => {
-      if (!(d.salesQuantity - d.returnedQuantity > 0)) return;
-      const day = ymd(d.invoice.soldDate);
-      if (!lastSale[d.productId] || day > lastSale[d.productId]) lastSale[d.productId] = day;
-    });
 
     const P = {};
     lots.forEach((l) => {
@@ -602,7 +591,7 @@ exports.getDeadStock = async (req, res, next) => {
     const rows = Object.values(P)
       .filter((p) => p.inStore + p.withSr > 0.0005)
       .map((p) => {
-        const last = lastSale[p.productId] || null;
+        const last = soldAt.has(p.productId) ? ymd(soldAt.get(p.productId)) : null;
         const since = last || p.firstReceived;
         const idleDays = since ? todayD.diff(dayjs(since), "day") : null;
         return {
@@ -670,11 +659,12 @@ exports.getPurchaseReport = async (req, res, next) => {
           .filter((l) => l.stockId === s.id)
           .forEach((l) => {
             const q = l.quantity + splitOutQty(l, entryLots);
+            const value = lineValue(l, r3(q));
             qty += q;
             const p = (prod[l.productId] ||= { productId: l.productId, qty: 0, value: 0, vat: 0, entries: new Set() });
             p.qty += q;
-            p.value += q * l.purchasePrice;
-            p.vat += (q * l.purchasePrice * (s.vatPercent || 0)) / 100;
+            p.value += value;
+            p.vat += (value * (s.vatPercent || 0)) / 100;
             p.entries.add(s.id);
           });
         return {
@@ -739,7 +729,7 @@ exports.getVatReport = async (req, res, next) => {
     const storeId = req.storeId;
     const [L, invoices, returns, stocks, suppliers, supReturns] = await Promise.all([
       loadLookups(prisma, storeId),
-      prisma.salesInvoice.findMany({ where: { storeId, soldDate: { gte: P.gte, lte: P.lte } }, orderBy: { soldDate: "asc" } }),
+      salesWithLines(storeId, P, { lines: false }),
       prisma.salesReturn.findMany({ where: { storeId, returnDate: { gte: P.gte, lte: P.lte } }, orderBy: { returnDate: "asc" } }),
       prisma.stock.findMany({ where: { storeId, date: { gte: P.dFrom, lte: P.dTo } }, orderBy: [{ date: "asc" }, { code: "asc" }] }),
       prisma.supplier.findMany({ where: { storeId }, select: { id: true, name: true } }),

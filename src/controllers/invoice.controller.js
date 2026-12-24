@@ -38,10 +38,12 @@ exports.getAllInvoices = async (req, res, next) => {
       if (to) where.soldDate.lte = dayjs(to).endOf("day").toDate();
     }
     if (boolParam(dueOnly)) where.totalDue = { gt: 0 };
+    // the app always asks for dates or one customer; without either, years of sales would hold up every other shop
+    const everything = !from && !to && !customerId && !where.totalDue;
 
     const [L, invoices] = await Promise.all([
       loadLookups(prisma, req.storeId),
-      prisma.salesInvoice.findMany({ where, include: INVOICE_LIST, orderBy: { soldDate: "desc" } }),
+      prisma.salesInvoice.findMany({ where, include: INVOICE_LIST, orderBy: { soldDate: "desc" }, ...(everything ? { take: 2000 } : {}) }),
     ]);
     const data = await invoiceViews(prisma, L, invoices, { withLocks: true });
     return res.status(200).json({ status: "success", results: data.length, data });

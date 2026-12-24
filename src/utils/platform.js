@@ -144,6 +144,8 @@ const shopPlace = ({ shopType, district, thana }) => {
  * (`setupPending`); skipping it adds the starter units and expense categories.
  */
 const createShop = async (tx, { businessName, shopName, code, modules, planId, trialEndsAt, paidUntil, address, phone, source, owner, ownerUserId, smsBalance = 0, shopType, district, thana }) => {
+  // one new shop at a time: two at once could pick the same shop code, or the same sign-in
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('create-shop'))`;
   // ownerUserId: one more shop for an existing owner (same company, same sign-in)
   const existing = ownerUserId ? await tx.user.findFirst({ where: { id: ownerUserId, isOwner: true } }) : null;
   if (ownerUserId && !existing) throw apiError.badRequest("Select the owner");

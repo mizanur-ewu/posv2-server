@@ -41,9 +41,9 @@ const couponFields = (b) => {
   const endDate = toDate(b.endDate);
   if (endDate < startDate) throw apiError.badRequest("The last day can't be before the first day");
   const usageLimit = int(b.usageLimit);
-  if (usageLimit !== null && !(Number.isInteger(usageLimit) && usageLimit >= 1)) throw apiError.badRequest("Total uses must be a whole number, 1 or more");
+  if (usageLimit !== null && !(Number.isInteger(usageLimit) && usageLimit >= 1 && usageLimit <= 1000000)) throw apiError.badRequest("Total uses must be a whole number, 1 or more");
   const perCustomerLimit = int(b.perCustomerLimit);
-  if (perCustomerLimit !== null && !(Number.isInteger(perCustomerLimit) && perCustomerLimit >= 1)) throw apiError.badRequest("Uses per customer must be a whole number, 1 or more");
+  if (perCustomerLimit !== null && !(Number.isInteger(perCustomerLimit) && perCustomerLimit >= 1 && perCustomerLimit <= 1000000)) throw apiError.badRequest("Uses per customer must be a whole number, 1 or more");
   return {
     code,
     title: String(b.title || "").trim().slice(0, 80) || null,

@@ -10,3 +10,7 @@ dist
 
 # Certificate files of direct printing (QZ Tray)
 certs
+
+# Pictures: products, logos, users (uploads) and customers' identity papers (private)
+uploads
+private

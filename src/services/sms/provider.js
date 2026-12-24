@@ -25,6 +25,7 @@ const send = async (number, message) => {
   if (!c.apiKey || !c.senderId) return { ok: false, error: "SMS gateway is not set up (SMS_API_KEY / SMS_SENDER_ID)", retry: false };
 
   let response;
+  let text;
   try {
     response = await fetch(c.url, {
       method: "POST",
@@ -32,12 +33,12 @@ const send = async (number, message) => {
       body: JSON.stringify({ api_key: c.apiKey, senderid: c.senderId, number, message }),
       signal: AbortSignal.timeout(15000),
     });
+    text = await response.text(); // the line can break here too
   } catch (e) {
     logger.warn(`SMS gateway not reachable: ${e.message}`);
     return { ok: false, error: `Gateway not reachable: ${e.message}`, retry: true };
   }
 
-  const text = await response.text();
   let data = null;
   try {
     data = JSON.parse(text);
@@ -49,10 +50,11 @@ const send = async (number, message) => {
     return { ok: false, error: `Gateway HTTP ${response.status}`, retry: response.status >= 500 };
   }
   const code = data?.response_code ?? data?.code;
-  if (code !== undefined && String(code) !== "202") {
-    const error = data?.error_message || data?.message || `Gateway code ${code}`;
+  if (String(code) !== "202") {
+    // no code at all (a web page, an empty answer): not accepted. Not tried again, in case it did go out.
+    const error = data?.error_message || data?.message || (code === undefined ? "The gateway gave an unknown answer" : `Gateway code ${code}`);
     logger.warn(`SMS rejected (${code}): ${error}`);
-    return { ok: false, error: `${error} (${code})`, retry: false };
+    return { ok: false, error: code === undefined ? error : `${error} (${code})`, retry: false };
   }
   return { ok: true, ref: String(data?.message_id ?? data?.success_message ?? "accepted").slice(0, 120) };
 };

@@ -24,8 +24,10 @@ const whose = (req, userId) => {
 
 /**
  * What the drawer should hold at the end of `date` for `userId`:
- * opening (last closing's cash kept in the drawer) + cash in − cash out, with every line it came from,
- * the non-cash money of the day and the day's sales by this user.
+ * opening (last closing's cash kept in the drawer, plus what moved since) + cash in − cash out, with every line
+ * it came from, the non-cash money of the day and the day's sales by this user.
+ * carried = cash that moved after the last closing and before `date`: days nobody closed, a sale made after the
+ * day was closed, or an entry of the closed day changed later. Left out, it would look like an error in the count.
  */
 const buildDay = async (storeId, userId, date) => {
   const [lines, last, sales, user] = await Promise.all([
@@ -50,12 +52,15 @@ const buildDay = async (storeId, userId, date) => {
     });
   const cashIn = r2(cashLines.reduce((a, l) => a + l.in, 0));
   const cashOut = r2(cashLines.reduce((a, l) => a + l.out, 0));
-  const openingCash = last ? r2(last.closingCash) : 0;
+  const lastDay = last ? dayjs(last.date).format("YYYY-MM-DD") : null;
+  const carried = last ? r2((await balanceBefore(prisma, storeId, date, CASH, { from: lastDay, userId })) - (last.cashIn - last.cashOut)) : 0;
+  const openingCash = last ? r2(last.closingCash + carried) : 0;
   return {
     date,
     user,
     lastClosing: last ? { date: last.date, closingCash: last.closingCash } : null,
     openingCash,
+    carried,
     cashIn,
     cashOut,
     expectedCash: r2(openingCash + cashIn - cashOut),
@@ -109,8 +114,14 @@ exports.closeDay = async (req, res, next) => {
     const userId = whose(req, b.userId);
     const exists = await prisma.cashClosing.findUnique({ where: { storeId_userId_date: { storeId: req.storeId, userId, date: toDate(date) } } });
     if (exists) throw apiError.conflict("This day is already closed. Reopen it first to close it again.");
+    // a later closing already counted this day's cash (its opening), so closing it now would count it twice
+    const later = await prisma.cashClosing.findFirst({ where: { storeId: req.storeId, userId, date: { gt: toDate(date) } }, select: { id: true } });
+    if (later) throw apiError.badRequest("A later day of this drawer is already closed. Reopen that day first.");
     const day = await buildDay(req.storeId, userId, date);
 
+    // the count must be sent (0 is fine: an empty drawer), or an empty request would close the day with nothing in it
+    const typed = b.countedCash !== undefined && b.countedCash !== null && b.countedCash !== "";
+    if (!(b.denominations && typeof b.denominations === "object") && !typed) throw apiError.badRequest("Enter the cash you counted");
     const denominations = {};
     let counted = 0;
     if (b.denominations && typeof b.denominations === "object") {
@@ -130,6 +141,7 @@ exports.closeDay = async (req, res, next) => {
 
     // opening can be corrected when there was no earlier closing (first day) – after that it follows the last closing
     const openingCash = day.lastClosing ? day.openingCash : r2(b.openingCash ?? 0);
+    if (!day.lastClosing && openingCash < 0) throw apiError.badRequest("The opening cash can't be negative");
     const expectedCash = r2(openingCash + day.cashIn - day.cashOut);
     const handedOver = r2(b.handedOver);
     if (handedOver < 0 || handedOver > counted + 0.001) throw apiError.badRequest("Handed over can't be more than the cash counted");

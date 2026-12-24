@@ -8,6 +8,8 @@ const { ensureDiscountsSwept, lotAvailable } = require("../../utils/stock/stockW
 const { loadLookups, skuViews, invoiceViews, issueViews, ISSUE_INCLUDE, lineRevenues } = require("../../utils/viewHelper");
 const { supplierDueRows, stockEntryTotals } = require("../supplier.controller");
 const { staffParties, staffLedgers, staffBalance } = require("../due.controller");
+const { salesWithLines } = require("../../utils/salesRows");
+const { moneySums } = require("../../utils/money");
 
 const sum = (arr, k) => r2(arr.reduce((a, x) => a + (typeof k === "function" ? k(x) : x[k] || 0), 0));
 const LOW_STOCK = 30;
@@ -30,20 +32,24 @@ const salesTotals = (invs) => {
   const returned = sum(invs, "returnedAmount");
   const profit = sum(invs, "profit");
   const netAfterReturn = r2(net - returned);
+  const cost = sum(invs, "cost");
+  const exVat = r2(profit + cost); // sales after returns, without VAT (profit is worked out from it)
   return {
     invoices: invs.length,
     gross: sum(invs, "subtotal"),
     discount: sum(invs, (i) => i.totalDiscount - (i.roundOff || 0)), // line + bill discounts + voucher
     roundOff: sum(invs, "roundOff"), // POS paisa dropped to whole taka: not a discount given
+    extraCharge: sum(invs, (i) => i.extraCharge || 0), // installment charge and late fees, on top of the goods
     vat: sum(invs, "vatAmount"),
+    vatAfterReturn: r2(netAfterReturn - exVat),
     net,
     returned,
     netAfterReturn,
     collected: sum(invs, (i) => i.totalPaid - i.refundedAmount),
     due: sum(invs, "totalDue"),
-    cost: sum(invs, "cost"),
+    cost,
     profit,
-    margin: netAfterReturn ? r2((profit / netAfterReturn) * 100) : 0,
+    margin: exVat ? r2((profit / exVat) * 100) : 0, // VAT is not the shop's money: as on the Profit report
     avgInvoice: invs.length ? r2(netAfterReturn / invs.length) : 0,
   };
 };
@@ -65,14 +71,12 @@ exports.getDashboard = async (req, res, next) => {
     const now = dayjs();
     const dealer = can("issues") || can("orders") || can("settlement");
 
-    const [L, invoices, prevInvoices, payments, refunds, expenses, expenseCats, tripExpenses, stocks, supplierPaid, adjustments, recent, openDue, ordersTaken, issuesOut, settled, openIssues, pending] =
+    const [L, invoices, prevInvoices, money, payments, refunds, expenses, expenseCats, tripExpenses, stocks, supplierPaid, adjustments, recent, openDue, ordersTaken, issuesOut, settled, openIssues, pending] =
       await Promise.all([
         loadLookups(prisma, storeId, { lots: true }),
-        prisma.salesInvoice.findMany({ where: { ...where, soldDate: tRange }, include: { details: true }, orderBy: { soldDate: "desc" } }),
-        prisma.salesInvoice.findMany({
-          where: { ...where, soldDate: { gte: P.prevFrom.toDate(), lte: P.prevTo.toDate() } },
-          select: { totalAmount: true, returnedAmount: true, vatAmount: true, details: { select: { salesQuantity: true, returnedQuantity: true, purchasePrice: true } } },
-        }),
+        salesWithLines(storeId, tRange),
+        salesWithLines(storeId, { gte: P.prevFrom.toDate(), lte: P.prevTo.toDate() }),
+        moneySums(prisma, storeId, { dates: dRange, times: tRange }),
         prisma.customerPayment.findMany({ where: { ...where, date: dRange }, select: { amount: true, paymentMethodId: true, dueCollection: true, issueId: true } }),
         prisma.salesReturn.findMany({ where: { ...where, returnDate: tRange }, select: { totalAmount: true, refundAmount: true, dueAdjusted: true } }),
         prisma.expense.findMany({ where: { ...where, date: dRange }, select: { amount: true, categoryId: true, paymentMethodId: true } }),
@@ -183,29 +187,30 @@ exports.getDashboard = async (req, res, next) => {
     // defective IMEI units (customer return / warranty replacement) are a loss until they go back to the supplier
     const stockLoss = r2(["damage", "expired", "lost", "defective", "warranty_replacement"].reduce((a, k) => a + (adj[k]?.amount || 0), 0) - (adj.count_gain?.amount || 0));
 
-    const moneyIn = collections.total;
-    const moneyOut = r2(refunded + storeExpense + tripExpense + purchase.supplierPaid);
-    const cashFlow = {
-      in: moneyIn,
-      out: moneyOut,
-      net: r2(moneyIn - moneyOut),
-      lines: [
-        { key: "collected", label: "Collected from customers", amount: moneyIn, sign: 1 },
-        { key: "refunded", label: "Refunded to customers", amount: refunded, sign: -1 },
-        ...(showExpense ? [{ key: "expense", label: "Expenses", amount: storeExpense, sign: -1 }] : []),
-        ...(dealer ? [{ key: "trip", label: "SR / delivery trip expenses", amount: tripExpense, sign: -1 }] : []),
-        ...(showPurchase ? [{ key: "supplier", label: "Paid to suppliers", amount: purchase.supplierPaid, sign: -1 }] : []),
-      ],
-    };
+    // the same money as the cash book (all methods). Only the lines this role may see are added up, and when some
+    // are hidden there is no "left in hand": the difference would give the hidden amounts away
+    const staffIn = r2(money.staff_payment - money.staff_advance);
+    const cashLines = [
+      { key: "collected", label: "Collected from customers", amount: r2(money.sale + money.due_collection), sign: 1 },
+      ...(dealer ? [{ key: "sr_deposit", label: "SR / delivery cash deposited", amount: money.sr_deposit, sign: 1 }] : []),
+      ...(staffIn ? [{ key: "staff", label: staffIn > 0 ? "Received from staff" : "Given to staff", amount: Math.abs(staffIn), sign: staffIn > 0 ? 1 : -1 }] : []),
+      { key: "refunded", label: "Refunded to customers", amount: money.refund, sign: -1 },
+      ...(showExpense ? [{ key: "expense", label: "Expenses", amount: money.expense, sign: -1 }] : []),
+      ...(showPurchase ? [{ key: "supplier", label: "Paid to suppliers", amount: money.supplier_payment, sign: -1 }] : []),
+    ];
+    const seesAll = (showExpense || !money.expense) && (showPurchase || !money.supplier_payment) && (dealer || !money.sr_deposit);
+    const moneyIn = sum(cashLines.filter((l) => l.sign > 0), "amount");
+    const moneyOut = sum(cashLines.filter((l) => l.sign < 0), "amount");
+    const cashFlow = { in: moneyIn, out: moneyOut, net: seesAll ? r2(moneyIn - moneyOut) : null, lines: cashLines };
 
     const profitLoss = {
       revenue: sales.netAfterReturn,
-      vat: sales.vat,
+      vat: sales.vatAfterReturn, // so that revenue − VAT − cost = gross profit
       cost: sales.cost,
       grossProfit: sales.profit,
       expense: showExpense ? expense.total : 0,
       stockLoss,
-      netProfit: r2(sales.profit - (showExpense ? expense.total : 0) - stockLoss),
+      netProfit: showExpense || !expense.total ? r2(sales.profit - expense.total - stockLoss) : null, // not without the expenses this role can't see
     };
 
     /* ---------- balances as of now ---------- */
@@ -223,7 +228,7 @@ exports.getDashboard = async (req, res, next) => {
       if (i.soldDate < c.oldest) c.oldest = i.soldDate;
     });
     const custRows = Object.values(custDue).sort((a, b) => b.due - a.due);
-    const receivable = {
+    const receivable = !can("customerDues") ? null : {
       total: sum(openDue, "totalDue"),
       customers: custRows.length,
       walkIn: r2(walkInDue),
@@ -271,8 +276,17 @@ exports.getDashboard = async (req, res, next) => {
         days: dayjs(l.expiryDate).diff(now.startOf("day"), "day"),
       }))
       .sort((a, b) => a.days - b.days);
-    const soldSkus = new Set(skus.filter((s) => s.soldQuantity > 0 || s.stockQuantity > 0 || s.issuedQuantity > 0).map((s) => s.id));
-    const low = skus.filter((s) => soldSkus.has(s.id) && !s.discount && s.stockQuantity < LOW_STOCK).sort((a, b) => a.stockQuantity - b.stockQuantity);
+    // per product, all its prices together: after a price change the old price has 0 left, but the product is not out of stock
+    const perProduct = new Map();
+    skus
+      .filter((s) => s.soldQuantity > 0 || s.stockQuantity > 0 || s.issuedQuantity > 0)
+      .forEach((s) => {
+        const p = perProduct.get(s.productId);
+        if (!p) perProduct.set(s.productId, { ...s });
+        // shown under the price that is still in stock, else the newest one
+        else perProduct.set(s.productId, { ...(s.stockQuantity > 0 || p.stockQuantity <= 0 ? s : p), stockQuantity: r3(p.stockQuantity + s.stockQuantity), issuedQuantity: r3(p.issuedQuantity + s.issuedQuantity) });
+      });
+    const low = [...perProduct.values()].filter((s) => s.stockQuantity < LOW_STOCK).sort((a, b) => a.stockQuantity - b.stockQuantity);
     const stock = {
       products: new Set(live.map((s) => s.productId)).size,
       skus: live.length,

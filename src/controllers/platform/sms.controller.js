@@ -32,7 +32,8 @@ exports.getSmsOverview = async (req, res, next) => {
         partsThisMonth: monthParts._sum.parts || 0,
         sentToday: todayCount,
         creditsHeld: stores.reduce((a, s) => a + s.smsBalance, 0),
-        logs: logs.map((l) => ({ ...l, shopName: l.storeId ? S.get(l.storeId)?.name || "(deleted shop)" : null, shopCode: l.storeId ? S.get(l.storeId)?.code : null })),
+        // password codes are never shown, not even to support
+        logs: logs.map((l) => ({ ...l, message: sms.maskCode(l), shopName: l.storeId ? S.get(l.storeId)?.name || "(deleted shop)" : null, shopCode: l.storeId ? S.get(l.storeId)?.code : null })),
       },
     });
   } catch (error) {
@@ -172,8 +173,10 @@ exports.addShopCredits = async (req, res, next) => {
     if (!amount || Math.abs(amount) > 100000) throw apiError.badRequest("Enter how many SMS");
     const store = await prisma.store.findUnique({ where: { id: req.params.id } });
     if (!store) throw apiError.notFound("Shop not found");
-    if (store.smsBalance + amount < 0) throw apiError.badRequest(`The shop has only ${store.smsBalance} SMS`);
-    const updated = await prisma.store.update({ where: { id: store.id }, data: { smsBalance: { increment: amount } } });
+    // checked in the same step as the change, so two at once (or SMS going out) can't take it below 0
+    const { count } = await prisma.store.updateMany({ where: { id: store.id, ...(amount < 0 ? { smsBalance: { gte: -amount } } : {}) }, data: { smsBalance: { increment: amount } } });
+    if (!count) throw apiError.badRequest(`The shop has only ${store.smsBalance} SMS`);
+    const updated = await prisma.store.findUnique({ where: { id: store.id } });
     await audit(req.platformUser, "sms.credits", { store, detail: `${amount > 0 ? "+" : ""}${amount} SMS → ${updated.smsBalance}${req.body.note ? ` · ${req.body.note}` : ""}` });
     return res.status(200).json({ status: "success", message: `${store.name} now has ${updated.smsBalance} SMS`, data: { smsBalance: updated.smsBalance } });
   } catch (error) {
