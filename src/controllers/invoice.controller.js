@@ -22,7 +22,10 @@ const invoiceDetailView = async (client, storeId, id) => {
   const inv = await client.salesInvoice.findFirst({ where: { id, storeId }, include: INVOICE_FULL });
   if (!inv) return null;
   const L = await loadLookups(client, storeId);
-  return (await invoiceViews(client, L, [inv], { withDetails: true }))[0];
+  const view = (await invoiceViews(client, L, [inv], { withDetails: true }))[0];
+  // late fees paid on an installment sale: part of the bill, but not given back with the goods (see createReturn)
+  const plan = await client.installmentPlan.findUnique({ where: { salesInvoiceId: id }, select: { fees: true } });
+  return { ...view, lateFeePaid: plan ? installment.paidFees(plan.fees) : 0 };
 };
 
 /** Sales history. Filters: channel, customerId, from, to, dueOnly. */

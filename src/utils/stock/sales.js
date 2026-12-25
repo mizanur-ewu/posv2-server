@@ -524,7 +524,14 @@ const createReturn = async (work, { invoiceId, lines = [], paymentMethodId, reas
       }
       if (list.length < q) {
         const soldLeft = inv.details.filter((x) => x.productId === d.productId).reduce((a, x) => a + x.salesQuantity - x.returnedQuantity, 0);
-        const named = await tx.serialNumber.count({ where: { ...work.where, invoiceId: inv.id, productId: d.productId, status: "sold" } });
+        // the units with an IMEI the customer still has for this product: a replacement of another product counts for the
+        // unit it replaced, and the units already named on another line of this return are taken off (like soldLeft)
+        const held = await tx.serialNumber.findMany({ where: { ...work.where, invoiceId: inv.id, status: "sold" }, select: { id: true, productId: true, replacedFromId: true } });
+        let named = 0;
+        for (const u of held) {
+          if (returnedUnits.some((x) => x.row.id === u.id && x.detail.id !== d.id)) continue;
+          if ((await lineProductOf(tx, work.where, u)) === d.productId) named += 1;
+        }
         const free = Math.max(0, Math.round(soldLeft - named));
         if (q - list.length > free) fail(`${work.pName(d.productId)}: choose the IMEI / serial number(s) that came back`);
       }

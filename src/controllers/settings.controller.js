@@ -19,6 +19,8 @@ const { ownerLoginRow } = require("../utils/owners");
 
 /** Paper sizes a sales receipt can print on (Store.receiptSize). */
 const RECEIPT_SIZES = ["58mm", "80mm", "a5", "a4"];
+/** Longest terms and conditions a shop can save (Store.receiptTerms). */
+const MAX_TERMS = 1000;
 
 const checkPassword = (pw) => {
   if (String(pw || "").length < 6) throw apiError.badRequest("Password must be at least 6 characters");
@@ -59,7 +61,7 @@ exports.getMeta = async (req, res, next) => {
     return res.status(200).json({
       status: "success",
       data: {
-        store: { id: store.id, code: store.code, name: store.name, logo: store.logo, address: store.address, phone: store.phone, binNo: store.binNo, receiptSize: store.receiptSize, useVariants: store.useVariants, useSerials: store.useSerials, useUnitConversion: store.useUnitConversion, useSubCategories: store.useSubCategories, useExpiry: store.useExpiry, allowDue: store.allowDue, useInstallment: store.useInstallment, payMethodIds: shopMethodIds(store), shopType: store.shopType, district: store.district, thana: store.thana, setupPending: store.setupPending, smsBalance: store.smsBalance, companyId: store.companyId, companyName: store.company?.name, createdAt: store.createdAt },
+        store: { id: store.id, code: store.code, name: store.name, logo: store.logo, address: store.address, phone: store.phone, binNo: store.binNo, receiptSize: store.receiptSize, receiptTerms: store.receiptTerms, useVariants: store.useVariants, useSerials: store.useSerials, useUnitConversion: store.useUnitConversion, useSubCategories: store.useSubCategories, useExpiry: store.useExpiry, allowDue: store.allowDue, useInstallment: store.useInstallment, payMethodIds: shopMethodIds(store), shopType: store.shopType, district: store.district, thana: store.thana, setupPending: store.setupPending, smsBalance: store.smsBalance, companyId: store.companyId, companyName: store.company?.name, createdAt: store.createdAt },
         subscription: store.subscription,
         billing: {
           ...req.billing,
@@ -119,6 +121,12 @@ exports.updateStore = async (req, res, next) => {
       if (!RECEIPT_SIZES.includes(b.receiptSize)) throw apiError.badRequest("Select a receipt size");
       data.receiptSize = b.receiptSize;
     }
+    // terms and conditions at the bottom of the sales receipt: lines are kept as typed, empty = none
+    if (b.receiptTerms !== undefined) {
+      const terms = String(b.receiptTerms ?? "").replace(/\r\n?/g, "\n").replace(/[^\S\n]+$/gm, "").replace(/\n{3,}/g, "\n\n").trim();
+      if (terms.length > MAX_TERMS) throw apiError.badRequest("Terms and conditions can be at most 1,000 characters");
+      data.receiptTerms = terms || null;
+    }
     // optional features: product variants, IMEI / serial numbers
     if (b.useVariants !== undefined) data.useVariants = !!b.useVariants;
     if (b.useSerials !== undefined) data.useSerials = !!b.useSerials;
@@ -147,7 +155,7 @@ exports.updateStore = async (req, res, next) => {
     return res.status(200).json({
       status: "success",
       message: "Shop details saved",
-      data: { name: store.name, logo: store.logo, address: store.address, phone: store.phone, binNo: store.binNo, receiptSize: store.receiptSize, useVariants: store.useVariants, useSerials: store.useSerials, useUnitConversion: store.useUnitConversion, useSubCategories: store.useSubCategories, useExpiry: store.useExpiry, allowDue: store.allowDue, useInstallment: store.useInstallment, payMethodIds: shopMethodIds(store), shopType: store.shopType, district: store.district, thana: store.thana },
+      data: { name: store.name, logo: store.logo, address: store.address, phone: store.phone, binNo: store.binNo, receiptSize: store.receiptSize, receiptTerms: store.receiptTerms, useVariants: store.useVariants, useSerials: store.useSerials, useUnitConversion: store.useUnitConversion, useSubCategories: store.useSubCategories, useExpiry: store.useExpiry, allowDue: store.allowDue, useInstallment: store.useInstallment, payMethodIds: shopMethodIds(store), shopType: store.shopType, district: store.district, thana: store.thana },
     });
   } catch (error) {
     logger.error(`Store update error: ${error.message}`);

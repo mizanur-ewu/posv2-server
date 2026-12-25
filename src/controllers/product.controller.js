@@ -154,6 +154,26 @@ const variantFields = (v, parent) => {
   };
 };
 
+/**
+ * Opening stock of a new product or variant from its body: { quantity, serials }. The stock of an IMEI product is its
+ * `serials` ("IMEI" or { serial, serial2 }), one for each unit; createStock checks them like in a stock entry.
+ */
+const openingOf = (x, trackSerial) => {
+  const quantity = Number(x.initialStock) || 0;
+  if (!trackSerial) return { quantity };
+  const serials = Array.isArray(x.serials) ? x.serials : [];
+  if (quantity > 0 && quantity !== serials.length) throw apiError.badRequest("Enter one IMEI / serial for each unit of the opening stock");
+  return { quantity: serials.length, serials };
+};
+
+/** The stock entry line of a product's opening stock, at its own prices. */
+const openingLine = (product, opening) => ({ productId: product.id, quantity: opening.quantity, purchasePrice: product.purchasePrice, sellingPrice: product.sellingPrice, vatPercent: product.vatPercent, ...(opening.serials ? { serials: opening.serials } : {}) });
+
+const checkOpeningPrices = (vList) =>
+  vList.forEach((v) => {
+    if (v.opening?.quantity > 0 && !(v.sellingPrice > 0)) throw apiError.badRequest(`${v.variantName}: enter a selling price for the opening stock`);
+  });
+
 const checkVariantList = async (storeId, list, exceptIds) => {
   const names = new Set();
   const codes = new Set();
@@ -174,6 +194,7 @@ const checkVariantList = async (storeId, list, exceptIds) => {
  * at the product's default purchase / selling price.
  * With `variants: [...]` (shop option "variants") the product becomes a parent and each variant a
  * product of its own (own barcode, prices and stock); `initialStock` then goes per variant.
+ * An IMEI product's opening stock comes with its `serials`, one per unit.
  */
 exports.createProduct = async (req, res, next) => {
   try {
@@ -183,17 +204,11 @@ exports.createProduct = async (req, res, next) => {
     const store = await prisma.store.findUnique({ where: { id: req.storeId }, select: { useVariants: true, useSerials: true } });
     if (variants.length && !store.useVariants) throw apiError.badRequest("Turn on product variants in Settings first");
     if (clean.trackSerial && !store.useSerials) throw apiError.badRequest("Turn on IMEI / serial numbers in Settings first");
-    // every unit of an IMEI product comes in with its IMEI: its stock is added with a Stock Entry, not as opening stock
-    const quantity = Number(req.body.initialStock) || 0;
-    if (clean.trackSerial && (quantity > 0 || variants.some((v) => (Number(v.initialStock) || 0) > 0))) {
-      throw apiError.badRequest("IMEI / serial products get their stock from a Stock Entry, where each unit's IMEI is entered. Save the product without opening stock.");
-    }
-    if (!variants.length && quantity > 0 && !(clean.sellingPrice > 0)) throw apiError.badRequest("Enter a selling price for the opening stock");
-    const vList = variants.map((v) => ({ ...variantFields(v, clean), initialStock: Number(v.initialStock) || 0 }));
+    const own = variants.length ? { quantity: 0 } : openingOf(req.body, clean.trackSerial);
+    if (own.quantity > 0 && !(clean.sellingPrice > 0)) throw apiError.badRequest("Enter a selling price for the opening stock");
+    const vList = variants.map((v) => ({ ...variantFields(v, clean), opening: openingOf(v, clean.trackSerial) }));
     if (variants.length) await checkVariantList(req.storeId, vList, []);
-    vList.forEach((v) => {
-      if (v.initialStock > 0 && !(v.sellingPrice > 0)) throw apiError.badRequest(`${v.variantName}: enter a selling price for the opening stock`);
-    });
+    checkOpeningPrices(vList);
 
     // the photo file is written first; if saving the product fails it is deleted again
     const product = await withUpload("products", req.storeId, image || undefined, null, (imagePath) => stockTransaction(ctxOf(req), async (work) => {
@@ -203,9 +218,7 @@ exports.createProduct = async (req, res, next) => {
         data: { ...tenant(req), ...clean, ...(vList.length ? { hasVariants: true, barcode: null } : {}), ...(imagePath ? { imagePath } : {}), code, createdById: req.user.id },
       });
       const opening = [];
-      if (!vList.length && quantity > 0) {
-        opening.push({ productId: created.id, quantity, purchasePrice: created.purchasePrice, sellingPrice: created.sellingPrice, vatPercent: created.vatPercent });
-      }
+      if (own.quantity > 0) opening.push(openingLine(created, own));
       let i = 0;
       for (const v of vList) {
         i += 1;
@@ -223,7 +236,7 @@ exports.createProduct = async (req, res, next) => {
             createdById: req.user.id,
           },
         });
-        if (v.initialStock > 0) opening.push({ productId: variant.id, quantity: v.initialStock, purchasePrice: variant.purchasePrice, sellingPrice: variant.sellingPrice, vatPercent: variant.vatPercent });
+        if (v.opening.quantity > 0) opening.push(openingLine(variant, v.opening));
       }
       if (opening.length) await createStock(work, { date: dayjs(), remark: "Opening stock", lines: opening });
       return created;
@@ -244,7 +257,8 @@ const unitsInHand = async (storeId, productIds) => {
 
 /**
  * Edit a product. For a parent, the shared fields (name, category, brand, unit, VAT, IMEI, warranty)
- * go to every variant too; `variants: [...]` edits variants (with id) and adds new ones (without id).
+ * go to every variant too; `variants: [...]` edits variants (with id) and adds new ones (without id, with their
+ * opening stock like in createProduct).
  */
 exports.updateProduct = async (req, res, next) => {
   try {
@@ -286,14 +300,19 @@ exports.updateProduct = async (req, res, next) => {
         if (!store.useVariants) throw apiError.badRequest("Turn on product variants in Settings first");
         if ((await unitsInHand(req.storeId, [id])) > 0) throw apiError.badRequest("This product has stock. Variants can only be added to a product without stock; make a new product with variants instead.");
       }
-      vList = variants.map((v) => ({ id: v.id || null, ...variantFields(v, clean) }));
+      vList = variants.map((v) => ({ id: v.id || null, ...variantFields(v, clean), opening: v.id ? null : openingOf(v, clean.trackSerial) }));
+      checkOpeningPrices(vList);
       if (vList.some((v) => v.id && !kids.some((k) => k.id === v.id))) throw apiError.badRequest("Variant not found");
       const keepNames = kids.filter((k) => !vList.some((v) => v.id === k.id)).map((k) => ({ variantName: k.variantName, barcode: k.barcode }));
       await checkVariantList(req.storeId, [...vList, ...keepNames], family);
     }
 
     // a new photo replaces the old file (deleted once the product is saved); null removes the photo
-    const product = await withUpload("products", req.storeId, image, existing.imagePath, (imagePath) => prisma.$transaction(async (tx) => {
+    // new variants with opening stock are saved together with their stock entry, in the shop's stock transaction
+    const withStock = vList.some((v) => v.opening?.quantity > 0);
+    const inTransaction = (fn) => (withStock ? stockTransaction(ctxOf(req), (work) => fn(work.tx, work)) : prisma.$transaction((tx) => fn(tx)));
+    const product = await withUpload("products", req.storeId, image, existing.imagePath, (imagePath) => inTransaction(async (tx, work) => {
+      const opening = [];
       const isParent = existing.hasVariants || vList.length > 0;
       const photo = imagePath === undefined ? {} : { imagePath };
       const saved = await tx.product.update({ where: { id }, data: { ...clean, ...photo, ...(isParent ? { hasVariants: true, barcode: null } : {}) } });
@@ -306,11 +325,13 @@ exports.updateProduct = async (req, res, next) => {
           n += 1;
           let code = `${existing.code}-${n}`;
           while (await tx.product.findFirst({ where: { storeId: req.storeId, code }, select: { id: true } })) code = `${existing.code}-${(n += 1)}`;
-          await tx.product.create({
+          const variant = await tx.product.create({
             data: { ...tenant(req), ...shared(clean), parentId: id, variantName: v.variantName, barcode: v.barcode, purchasePrice: v.purchasePrice, sellingPrice: v.sellingPrice, status: v.status, code, createdById: req.user.id },
           });
+          if (v.opening.quantity > 0) opening.push(openingLine(variant, v.opening));
         }
       }
+      if (opening.length) await createStock(work, { date: dayjs(), remark: "Opening stock", lines: opening });
       return saved;
     }));
     return res.status(200).json({ status: "success", message: "Product updated", data: product });

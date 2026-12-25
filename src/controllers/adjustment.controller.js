@@ -56,7 +56,8 @@ exports.getAllAdjustments = async (req, res, next) => {
           lotNo: lot?.seq,
           expiryDate: lot?.expiryDate,
           purchasePrice: lot?.purchasePrice,
-          costValue: r2(a.quantity * (lot?.purchasePrice || 0)),
+          // the amount that was booked (an IMEI unit has its own cost); a shortage is booked at the sale price
+          costValue: a.adjustmentType === "shortage" ? r2(a.quantity * (lot?.purchasePrice || 0)) : r2(a.amount),
           supplier: a.supplierId ? S.get(a.supplierId)?.name : null,
           employee: a.employeeId ? L.eName(a.employeeId) : null,
           issueNo: a.issueId ? I.get(a.issueId)?.issueNo : null,

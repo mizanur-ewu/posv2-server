@@ -187,11 +187,18 @@ exports.getToday = async (req, res, next) => {
   }
 };
 
-/** Sale invoices that are on installments: { invoiceId: { id, planNo, status } } (Dues and Sales History tag them). */
+/**
+ * Sale invoices that are on installments: { invoiceId: { id, planNo, status, charged } } (Dues and Sales History tag them).
+ * charged: the installment charge a cancelled plan left on the bill, so starting it again doesn't charge twice unnoticed.
+ */
 exports.getInvoiceMap = async (req, res, next) => {
   try {
-    const plans = await prisma.installmentPlan.findMany({ where: { storeId: req.storeId }, select: { id: true, planNo: true, status: true, salesInvoiceId: true } });
-    const data = Object.fromEntries(plans.map((p) => [p.salesInvoiceId, { id: p.id, planNo: p.planNo, status: p.status }]));
+    const plans = await prisma.installmentPlan.findMany({ where: { storeId: req.storeId }, select: { id: true, planNo: true, status: true, salesInvoiceId: true, fees: true } });
+    const cancelled = plans.filter((p) => p.status === "cancelled").map((p) => p.salesInvoiceId);
+    const invoices = cancelled.length ? await prisma.salesInvoice.findMany({ where: { id: { in: cancelled } }, select: { id: true, extraCharge: true } }) : [];
+    const extra = new Map(invoices.map((i) => [i.id, i.extraCharge]));
+    const charged = (p) => (p.status === "cancelled" ? Math.max(0, r2((extra.get(p.salesInvoiceId) || 0) - I.paidFees(p.fees))) : 0);
+    const data = Object.fromEntries(plans.map((p) => [p.salesInvoiceId, { id: p.id, planNo: p.planNo, status: p.status, charged: charged(p) }]));
     return res.status(200).json({ status: "success", data });
   } catch (error) {
     next(error);

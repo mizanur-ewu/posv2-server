@@ -334,6 +334,7 @@ model Store {
   // shop options and SMS
   binNo                String? // VAT registration no (BIN), printed on receipts
   receiptSize          String                @default("80mm") // sales receipt paper: 58mm | 80mm | a5 | a4 (can be changed for one print)
+  receiptTerms         String? // terms and conditions printed at the bottom of sales receipts, as typed (one per line)
   logo                 String? // "/uploads/logo/<storeId>/<file>" (src/utils/uploads.js), shown in the app and on receipts
   useVariants          Boolean               @default(false) // products can have variants (size, colour …)
   useSerials           Boolean               @default(false) // products can track IMEI / serial numbers and warranty

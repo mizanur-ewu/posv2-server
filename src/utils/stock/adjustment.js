@@ -189,7 +189,7 @@ const adjustStockEntry = async (work, { stockId, type, items: rawItems = [], rea
   return { refNo, records };
 };
 
-/** Edit a manual adjustment: type (same direction), quantity, reason, date. */
+/** Edit a manual adjustment: type (same direction), quantity, reason, date. IMEI products: reason and date only. */
 const updateAdjustment = async (work, id, { type, quantity, reason, date }) => {
   const a = await work.tx.stockAdjustment.findFirst({ where: { ...work.where, id } });
   if (!a) fail("Adjustment not found");
@@ -201,9 +201,13 @@ const updateAdjustment = async (work, id, { type, quantity, reason, date }) => {
   const [lot] = await work.loadLots([a.stockDetailsId]);
   if (!lot) fail("Lot not found");
   await work.loadProducts();
-  if (work.product(lot.productId)?.trackSerial) fail(`${work.pName(lot.productId)} has IMEI / serial numbers: delete this adjustment and add it again`);
   const q = r3(quantity);
   if (!(q > 0)) fail("Quantity must be greater than 0");
+  if (work.product(lot.productId)?.trackSerial) {
+    // its units are in the IMEI register with this type: only the date and the reason can be corrected here
+    if (newType !== a.adjustmentType || q !== r3(a.quantity)) fail(`${work.pName(lot.productId)} has IMEI / serial numbers: delete this adjustment and add it again`);
+    return work.tx.stockAdjustment.update({ where: { id }, data: { reason: reason ?? a.reason, date: toDate(date || a.date), updatedById: work.ctx.userId } });
+  }
   const delta = r3(q - a.quantity);
   const out = meta.direction === "out";
   // out: more qty needs stock; in: less qty takes stock back out
