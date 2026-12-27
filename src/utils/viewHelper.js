@@ -16,23 +16,32 @@ const safeUser = ({ password, phoneKey, isDemo, store, role, ...u }) => ({ ...u,
 
 /**
  * Everything most views need, loaded in parallel: products, units, categories, brands, users,
- * employees, customers, SKUs, discounts, payment methods. `lots: true` also loads every lot.
+ * employees, customers, SKUs, discounts, payment methods. `lots: true` also loads every lot, `openLots: true` only
+ * those with stock left. `people: false`: without users, employees, customers and payment methods (SKU views need none).
  */
-const loadLookups = async (client, storeId, { lots = false } = {}) => {
+const loadLookups = async (client, storeId, { lots = false, people = true, openLots = false } = {}) => {
   const where = { storeId };
+  // openLots: leave out sold-out lots (a shop keeps every lot it ever bought). A count gain can leave stock in a lot that is sold out
+  const lotFields = client.stockDetails.fields;
+  const lotQuery = openLots
+    ? {
+        where: { ...where, OR: [{ quantity: { gt: lotFields.soldQuantity } }, { adjustQuantity: { lt: 0 } }] },
+        select: { id: true, stockSummaryId: true, quantity: true, soldQuantity: true, adjustQuantity: true, issuedQuantity: true, purchasePrice: true, expiryDate: true },
+      }
+    : { where };
   const [products, units, categories, subCategories, brands, users, employees, customers, skus, discounts, paymentMethods, allLots] = await Promise.all([
     client.product.findMany({ where }),
     client.unit.findMany({ where, select: { id: true, name: true, code: true } }),
     client.category.findMany({ where, select: { id: true, name: true } }),
     client.subCategory.findMany({ where, select: { id: true, name: true, categoryId: true } }),
     client.brand.findMany({ where, select: { id: true, name: true } }),
-    client.user.findMany({ where, select: { id: true, name: true, roleId: true, phone: true, status: true } }),
-    client.employee.findMany({ where }),
-    client.customer.findMany({ where }),
+    people ? client.user.findMany({ where, select: { id: true, name: true, roleId: true, phone: true, status: true } }) : [],
+    people ? client.employee.findMany({ where }) : [],
+    people ? client.customer.findMany({ where }) : [],
     client.stockSummary.findMany({ where, orderBy: { createdAt: "asc" } }),
     client.discount.findMany({ where }),
-    client.paymentMethod.findMany({ orderBy: { sortOrder: "asc" } }),
-    lots ? client.stockDetails.findMany({ where }) : null,
+    people ? client.paymentMethod.findMany({ orderBy: { sortOrder: "asc" } }) : [],
+    lots || openLots ? client.stockDetails.findMany(lotQuery) : null,
   ]);
 
   const L = {

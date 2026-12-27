@@ -44,12 +44,12 @@ const allocate = (lots, quantity, availFn) => {
   return picks;
 };
 
-/** Running number per store (atomic). */
-const nextCounter = async (tx, ctx, key, start = 0) => {
+/** Running number per store (atomic). `count`: take that many at once, the last one is returned. */
+const nextCounter = async (tx, ctx, key, start = 0, count = 1) => {
   const row = await tx.counter.upsert({
     where: { storeId_key: { storeId: ctx.storeId, key } },
-    create: { storeId: ctx.storeId, companyId: ctx.companyId, key, value: start + 1 },
-    update: { value: { increment: 1 } },
+    create: { storeId: ctx.storeId, companyId: ctx.companyId, key, value: start + count },
+    update: { value: { increment: count } },
   });
   return row.value;
 };
@@ -207,6 +207,39 @@ class StockWork {
     return sku;
   }
 
+  /**
+   * The SKUs of many { productId, sellingPrice } lines in one go: those there are read together, the others are made
+   * together (numbered in the order of the lines). findOrCreateSku then finds each of them without asking the database.
+   */
+  async prepareSkus(lines) {
+    const keyOf = (s) => `${s.productId}|${r2(s.sellingPrice).toFixed(2)}`;
+    const want = new Map(lines.map((l) => [keyOf(l), { productId: l.productId, sellingPrice: r2(l.sellingPrice) }]));
+    this.skus.forEach((s) => !s.discountId && !this.deletedSkus.has(s.id) && want.delete(keyOf(s)));
+    if (!want.size) return;
+    const there = await this.tx.stockSummary.findMany({
+      where: { ...this.where, discountId: null, productId: { in: [...new Set([...want.values()].map((s) => s.productId))] } },
+      select: { id: true, productId: true, sellingPrice: true },
+    });
+    const ids = [];
+    there.forEach((s) => {
+      if (!this.deletedSkus.has(s.id) && want.delete(keyOf(s))) ids.push(s.id);
+    });
+    await this.loadSkus(ids);
+    if (!want.size) return;
+    const first = (await nextCounter(this.tx, this.ctx, "SKU", 100100, want.size)) - want.size + 1;
+    const now = Date.now();
+    const made = await this.tx.stockSummary.createManyAndReturn({
+      // a millisecond apart: SKU lists are in the order they were made
+      data: [...want.values()].map((s, i) => ({ ...this.tenant, ...s, sku: `SK${first + i}`, createdAt: new Date(now + i) })),
+    });
+    made
+      .sort((a, b) => Number(a.sku.slice(2)) - Number(b.sku.slice(2)))
+      .forEach((s) => {
+        this.skus.set(s.id, s);
+        this.loadedSkus.add(s.id);
+      });
+  }
+
   /** SKU of (product, selling price). Discount SKUs are never reused by stock entries or repricing. */
   async findOrCreateSku(productId, sellingPrice) {
     const price = r2(sellingPrice);
@@ -226,36 +259,51 @@ class StockWork {
     return sku || this.createSku({ productId, sellingPrice: price });
   }
 
-  async createLot(data) {
-    const seq = await nextCounter(this.tx, this.ctx, "LOT");
+  _lotRow(data, seq) {
     let rootStockId = data.stockId || null;
     if (!rootStockId && data.sourceStockDetailsId) rootStockId = this.lot(data.sourceStockDetailsId)?.rootStockId || null;
-    const lot = await this.tx.stockDetails.create({
-      data: {
-        ...this.tenant,
-        seq,
-        stockId: data.stockId || null,
-        rootStockId,
-        productId: data.productId,
-        stockSummaryId: data.stockSummaryId,
-        purchasePrice: r6(data.purchasePrice),
-        sellingPrice: r2(data.sellingPrice),
-        vatPercent: Number(data.vatPercent) || 0,
-        quantity: r3(data.quantity),
-        expiryDate: toDate(data.expiryDate),
-        date: toDate(data.date || today()),
-        // bought in another standard unit: what the entry said (2 ton), for the entry's own screens
-        entryUnitName: data.entryUnitName || null,
-        entryFactor: data.entryFactor || null,
-        entryQty: data.entryQty ?? null,
-        sourceStockDetailsId: data.sourceStockDetailsId || null,
-        discountId: data.discountId || null,
-        createdById: this.ctx.userId,
-      },
-    });
+    return {
+      ...this.tenant,
+      seq,
+      stockId: data.stockId || null,
+      rootStockId,
+      productId: data.productId,
+      stockSummaryId: data.stockSummaryId,
+      purchasePrice: r6(data.purchasePrice),
+      sellingPrice: r2(data.sellingPrice),
+      vatPercent: Number(data.vatPercent) || 0,
+      quantity: r3(data.quantity),
+      expiryDate: toDate(data.expiryDate),
+      date: toDate(data.date || today()),
+      // bought in another standard unit: what the entry said (2 ton), for the entry's own screens
+      entryUnitName: data.entryUnitName || null,
+      entryFactor: data.entryFactor || null,
+      entryQty: data.entryQty ?? null,
+      sourceStockDetailsId: data.sourceStockDetailsId || null,
+      discountId: data.discountId || null,
+      createdById: this.ctx.userId,
+    };
+  }
+
+  async createLot(data) {
+    const seq = await nextCounter(this.tx, this.ctx, "LOT");
+    const lot = await this.tx.stockDetails.create({ data: this._lotRow(data, seq) });
     this._trackLot(lot);
     this.dirtySkus.add(lot.stockSummaryId);
     return lot;
+  }
+
+  /** Many lots at once, numbered in the order given (a stock entry with 50 products). */
+  async createLots(list) {
+    if (!list.length) return;
+    const first = (await nextCounter(this.tx, this.ctx, "LOT", 0, list.length)) - list.length + 1;
+    const lots = await this.tx.stockDetails.createManyAndReturn({ data: list.map((data, i) => this._lotRow(data, first + i)) });
+    lots
+      .sort((a, b) => a.seq - b.seq)
+      .forEach((lot) => {
+        this._trackLot(lot);
+        this.dirtySkus.add(lot.stockSummaryId);
+      });
   }
 
   deleteLot(id) {
@@ -308,6 +356,25 @@ class StockWork {
   }
 
   /* ---------------- write ---------------- */
+  /** The SKU caches; several of them in one statement (an entry of 50 products is one trip to the database, not 50). */
+  async _writeSkus(skus) {
+    if (!skus.length) return;
+    if (skus.length === 1) {
+      const [s] = skus;
+      await this.tx.stockSummary.update({ where: { id: s.id }, data: { stockQuantity: s.stockQuantity, soldQuantity: s.soldQuantity, issuedQuantity: s.issuedQuantity } });
+      return;
+    }
+    const col = (f) => skus.map((s) => String(r3(s[f])));
+    const at = new Date().toISOString().replace("Z", ""); // the column holds UTC without a zone, as Prisma writes it
+    const n = await this.tx.$executeRaw`
+      UPDATE "StockSummary" s
+      SET "stockQuantity" = v.stock, "soldQuantity" = v.sold, "issuedQuantity" = v.issued, "updatedAt" = ${at}::timestamp
+      FROM unnest(${skus.map((s) => s.id)}::text[], ${col("stockQuantity")}::text[]::numeric[], ${col("soldQuantity")}::text[]::numeric[], ${col("issuedQuantity")}::text[]::numeric[])
+        AS v(id, stock, sold, issued)
+      WHERE s.id = v.id AND s."storeId" = ${this.ctx.storeId}`;
+    if (n !== skus.length) throw new Error(`SKU totals: ${n} of ${skus.length} written`); // rolls everything back
+  }
+
   /** allowNegative: only for a dry run whose changes are thrown away (a sales return opened to be corrected). */
   async flush({ allowNegative = false } = {}) {
     const touched = new Set(this.dirtySkus);
@@ -355,15 +422,9 @@ class StockWork {
       }
     }
 
-    for (const skuId of touched) {
-      if (this.deletedSkus.has(skuId) || !this.skus.has(skuId)) continue;
-      this.recalc(skuId);
-      const sku = this.skus.get(skuId);
-      await this.tx.stockSummary.update({
-        where: { id: skuId },
-        data: { stockQuantity: sku.stockQuantity, soldQuantity: sku.soldQuantity, issuedQuantity: sku.issuedQuantity },
-      });
-    }
+    const changed = [...touched].filter((id) => !this.deletedSkus.has(id) && this.skus.has(id));
+    changed.forEach((id) => this.recalc(id));
+    await this._writeSkus(changed.map((id) => this.skus.get(id)));
     this.dirtySkus.clear();
 
     if (this.deletedSkus.size) {

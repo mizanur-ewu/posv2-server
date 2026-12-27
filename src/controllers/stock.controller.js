@@ -15,7 +15,7 @@ const {
   entryPaymentOf,
   stockChecks,
   stockDeleteBlockReason,
-  priceChangeConflict,
+  priceChangeConflicts,
   createStock,
   updateStock,
   deleteStock,
@@ -226,31 +226,40 @@ exports.deleteStock = async (req, res, next) => {
 exports.checkPriceConflicts = async (req, res, next) => {
   try {
     const lines = Array.isArray(req.body.lines) ? req.body.lines : [];
+    const asked = lines
+      .map((l, lineIndex) => ({ ...l, lineIndex }))
+      .filter((l) => l.productId);
     const products = indexBy(
       await prisma.product.findMany({
-        where: { storeId: req.storeId },
+        where: {
+          storeId: req.storeId,
+          id: { in: [...new Set(asked.map((l) => String(l.productId)))] },
+        },
         select: { id: true, name: true, unit: { select: { code: true } } },
       }),
     );
-    const data = [];
-    for (const [idx, l] of lines.entries()) {
-      if (!l?.productId) continue;
-      // a line bought in another unit (2 ton @ 94,000): its purchase price per product unit
-      const f = l.unitCode ? factorOf(l.unitCode, products.get(l.productId)?.unit?.code) : 1;
-      const c = await priceChangeConflict(
-        prisma,
-        req.storeId,
-        l.productId,
-        f ? Number(l.purchasePrice) / f : l.purchasePrice,
-        l.sellingPrice,
-      );
-      if (c)
-        data.push({
-          ...c,
-          lineIndex: idx,
-          productName: products.get(l.productId)?.name || "—",
-        });
-    }
+    // a line bought in another unit (2 ton @ 94,000): its purchase price per product unit
+    const inUnit = asked.map((l) => {
+      const f = l.unitCode
+        ? factorOf(l.unitCode, products.get(l.productId)?.unit?.code)
+        : 1;
+      return {
+        ...l,
+        purchasePrice: f ? Number(l.purchasePrice) / f : l.purchasePrice,
+      };
+    });
+    const found = await priceChangeConflicts(prisma, req.storeId, inUnit);
+    const data = found.flatMap((c, i) =>
+      c
+        ? [
+            {
+              ...c,
+              lineIndex: asked[i].lineIndex,
+              productName: products.get(c.productId)?.name || "—",
+            },
+          ]
+        : [],
+    );
     return res.status(200).json({ status: "success", data });
   } catch (error) {
     logger.error(`Price conflict check error: ${error.message}`);
@@ -262,7 +271,10 @@ exports.checkPriceConflicts = async (req, res, next) => {
 exports.getSkus = async (req, res, next) => {
   try {
     await ensureDiscountsSwept(prisma, ctxOf(req));
-    const L = await loadLookups(prisma, req.storeId, { lots: true });
+    const L = await loadLookups(prisma, req.storeId, {
+      openLots: true,
+      people: false,
+    });
     const onlyAvailable = boolParam(req.query.onlyAvailable);
     const data = skuViews(
       L,
@@ -345,7 +357,7 @@ exports.lookupCode = async (req, res, next) => {
         .status(200)
         .json({ status: "success", data: { type: "none" } });
 
-    const L = await loadLookups(prisma, req.storeId);
+    const L = await loadLookups(prisma, req.storeId, { people: false });
     const skus = sku
       ? [sku]
       : L.skuList.filter(

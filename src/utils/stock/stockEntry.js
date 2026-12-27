@@ -1,5 +1,5 @@
 const dayjs = require("dayjs");
-const { r2, r3, r6, toDate, today, pastDay } = require("../helperFunction");
+const { r2, r3, r6, toDate, today, pastDay, indexBy } = require("../helperFunction");
 const { ADJUSTMENT_TYPES } = require("./constants");
 const { loadConverter } = require("../units");
 const { fail, lotAvailable, nextNo } = require("./stockWork");
@@ -198,26 +198,34 @@ const stockDeleteBlockReason = (check) => {
 
 /**
  * Show the popup when a line has the same purchase price as the product's latest lot but a
- * different selling price, and the old SKU still has stock. Returns conflict info or null.
+ * different selling price, and the old SKU still has stock. One answer per line: conflict info or null.
  */
-const priceChangeConflict = async (client, storeId, productId, purchasePrice, sellingPrice) => {
-  const last = await client.stockDetails.findFirst({
-    where: { storeId, productId, stockId: { not: null } },
+const priceChangeConflicts = async (client, storeId, lines) => {
+  const lasts = await client.stockDetails.findMany({
+    where: { storeId, productId: { in: [...new Set(lines.map((l) => String(l.productId)))] }, stockId: { not: null } },
     orderBy: [{ date: "desc" }, { seq: "desc" }],
+    distinct: ["productId"],
+    select: { productId: true, purchasePrice: true, sellingPrice: true, stockSummaryId: true },
   });
-  if (!last) return null;
-  if (r2(last.purchasePrice) !== r2(purchasePrice)) return null;
-  if (r2(last.sellingPrice) === r2(sellingPrice)) return null;
-  const oldSku = await client.stockSummary.findFirst({ where: { storeId, id: last.stockSummaryId } });
-  if (!oldSku || oldSku.stockQuantity <= 0) return null;
-  return {
-    productId,
-    oldSkuId: oldSku.id,
-    oldSku: oldSku.sku,
-    oldPrice: oldSku.sellingPrice,
-    newPrice: r2(sellingPrice),
-    availableQty: oldSku.stockQuantity,
-  };
+  const lastOf = indexBy(lasts, "productId");
+  const changed = lines.map((l) => {
+    const last = lastOf.get(l.productId);
+    return last && r2(last.purchasePrice) === r2(l.purchasePrice) && r2(last.sellingPrice) !== r2(l.sellingPrice) ? last : null;
+  });
+  const ids = [...new Set(changed.filter(Boolean).map((x) => x.stockSummaryId))];
+  const skus = indexBy(ids.length ? await client.stockSummary.findMany({ where: { storeId, id: { in: ids } } }) : []);
+  return lines.map((l, i) => {
+    const oldSku = changed[i] && skus.get(changed[i].stockSummaryId);
+    if (!oldSku || oldSku.stockQuantity <= 0) return null;
+    return {
+      productId: l.productId,
+      oldSkuId: oldSku.id,
+      oldSku: oldSku.sku,
+      oldPrice: oldSku.sellingPrice,
+      newPrice: r2(l.sellingPrice),
+      availableQty: oldSku.stockQuantity,
+    };
+  });
 };
 
 /** Option A: split every lot of the old SKU that has stock into the new-price SKU. */
@@ -335,10 +343,21 @@ const createStock = async (work, payload) => {
     },
   });
 
+  // SKUs and lots are read and written together, so 50 products take about as long to save as one
+  await work.prepareSkus(lines);
+  let waiting = []; // lots not written yet, in the order of the lines
+  const writeLots = async () => {
+    await work.createLots(waiting);
+    waiting.forEach((l) => work.recalc(l.stockSummaryId));
+    waiting = [];
+  };
   for (const ln of lines) {
-    if (ln.repriceOption === "A" && ln.oldSkuId) await repriceOldSku(work, ln.oldSkuId, ln.sellingPrice);
+    if (ln.repriceOption === "A" && ln.oldSkuId) {
+      await writeLots(); // the old stock is split as it is after the lines before this one
+      await repriceOldSku(work, ln.oldSkuId, ln.sellingPrice);
+    }
     const sku = await work.findOrCreateSku(ln.productId, ln.sellingPrice);
-    await work.createLot({
+    waiting.push({
       stockId: stock.id,
       productId: ln.productId,
       stockSummaryId: sku.id,
@@ -350,7 +369,9 @@ const createStock = async (work, payload) => {
       date: stock.date,
       ...entryFields(ln),
     });
-    work.recalc(sku.id);
+  }
+  await writeLots();
+  for (const ln of lines) {
     const product = work.product(ln.productId);
     if (product.trackSerial) {
       await addSerials(tx, ctx, {
@@ -497,6 +518,7 @@ const updateStock = async (work, stockId, payload) => {
 
   // stock of a lot that moved to a discount / new price is the same goods: it follows the lot's expiry date
   const splitsOf = (lot) => entry.filter((l) => l.sourceStockDetailsId === lot.id).flatMap((l) => [l, ...splitsOf(l)]);
+  await work.prepareSkus(lines.filter((ln) => !ln.lotId || !used.has(ln.lotId)));
   for (const ln of lines) {
     const expiryDate = ln.expiryDate ? dayjs(ln.expiryDate).format("YYYY-MM-DD") : null;
     if (ln.lotId) {
@@ -643,7 +665,7 @@ module.exports = {
   usedLotIds,
   stockChecks,
   stockDeleteBlockReason,
-  priceChangeConflict,
+  priceChangeConflicts,
   repriceOldSku,
   createStock,
   updateStock,

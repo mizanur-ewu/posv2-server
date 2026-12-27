@@ -190,14 +190,12 @@ const addSerials = async (tx, ctx, { product, serials, quantity, stockId = null,
   if (bad.length) fail(`${product.name}: ${bad.slice(0, 5).join(" · ")}`);
   const taken = await existingErrors(tx, ctx.storeId, list, type);
   if (taken.length) fail(taken.slice(0, 5).map((t) => t.error).join(" · "));
-  const created = [];
-  for (const u of units) {
-    created.push(
-      await tx.serialNumber.create({
-        data: { serial: u.serial, serial2: u.serial2, productId: product.id, stockId, purchasePrice, status: "in_stock", adjustmentRef, storeId: ctx.storeId, companyId: ctx.companyId },
-      }),
-    );
-  }
+  const now = Date.now();
+  const rows = await tx.serialNumber.createManyAndReturn({
+    // a millisecond apart: lists of units are in the order they were entered
+    data: units.map((u, i) => ({ serial: u.serial, serial2: u.serial2, productId: product.id, stockId, purchasePrice, status: "in_stock", adjustmentRef, storeId: ctx.storeId, companyId: ctx.companyId, createdAt: new Date(now + i), updatedAt: new Date(now + i) })),
+  });
+  const created = units.map((u) => rows.find((r) => r.serial === u.serial));
   if (event) await logEvents(tx, ctx, created.map((r) => ({ serialId: r.id, productId: r.productId, type: event.type, refNo: event.refNo, note: event.note })));
   return created;
 };
