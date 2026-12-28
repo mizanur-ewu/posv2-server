@@ -4,11 +4,11 @@
  * `options` are the shop options a new shop of that kind starts with.
  */
 const SHOP_TYPES = {
-  mobile: { useSerials: true },
-  gadget: { useSerials: true },
-  computer: { useSerials: true },
-  electronics: { useSerials: true },
-  electrical: {},
+  mobile: { useSerials: true, useWarranty: true },
+  gadget: { useSerials: true, useWarranty: true },
+  computer: { useSerials: true, useWarranty: true },
+  electronics: { useSerials: true, useWarranty: true },
+  electrical: { useWarranty: true },
   clothing: { useVariants: true },
   footwear: { useVariants: true },
   bags: {},
@@ -34,6 +34,7 @@ const isShopType = (k) => Object.prototype.hasOwnProperty.call(SHOP_TYPES, k);
 const typeOptions = (k) => ({
   useVariants: !!SHOP_TYPES[k]?.useVariants,
   useSerials: !!SHOP_TYPES[k]?.useSerials,
+  useWarranty: !!SHOP_TYPES[k]?.useWarranty,
   useUnitConversion: !!SHOP_TYPES[k]?.useUnitConversion,
   useSubCategories: !!SHOP_TYPES[k]?.useSubCategories, // off for every kind: the owner turns it on when needed
   useExpiry: !!SHOP_TYPES[k]?.useExpiry, // kinds that sell dated goods (food, medicine, cosmetics …)

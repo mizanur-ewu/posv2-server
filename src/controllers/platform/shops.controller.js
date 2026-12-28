@@ -10,6 +10,7 @@ const { getPlatformSettings, billingOf, audit, createShop, saveShopLogo, loginTa
 const { imageFromBody, withUpload, removeUploads, removeStoreUploads } = require("../../utils/uploads");
 const { signShopToken } = require("../auth.controller");
 const { isShopType, cleanText, typeOptions } = require("../../utils/shopTypes");
+const { usesWarranty } = require("../../utils/warrantyTerms");
 const { defaultRoles } = require("../../utils/permissions");
 const { ownerRows, ownerLoginRow } = require("../../utils/owners");
 const { wipeBusinessData } = require("../../utils/shopData");
@@ -68,6 +69,7 @@ const shopRow = (store, settings, stats, sales) => ({
   smsBalance: store.smsBalance,
   useVariants: store.useVariants,
   useSerials: store.useSerials,
+  useWarranty: usesWarranty(store),
   useUnitConversion: store.useUnitConversion,
   useSubCategories: store.useSubCategories,
   useExpiry: store.useExpiry,

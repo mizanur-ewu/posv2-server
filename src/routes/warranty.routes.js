@@ -1,6 +1,7 @@
 const express = require("express");
 const {
   lookup,
+  search,
   listSerials,
   checkSerials,
   updateSerial,
@@ -20,6 +21,8 @@ const router = express.Router();
 
 // IMEI / serial register and warranty lookup
 router.get("/lookup", authenticateJWT, authorizePermission("warranty"), lookup);
+// find a warranty: IMEI, invoice no, customer, product or claim no
+router.get("/search", authenticateJWT, authorizePermission("warranty"), search);
 router.get("/serials", authenticateJWT, authorizePermission("warranty", "inventory"), listSerials);
 // new IMEIs checked before saving (stock entry chips, count gain, replacement IMEI)
 router.post("/serials/check", authenticateJWT, authorizePermission("stock:create", "adjustments:create", "warranty"), checkSerials);

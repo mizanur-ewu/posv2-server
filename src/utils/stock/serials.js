@@ -217,15 +217,23 @@ const takeSerials = async (tx, ctx, { product, serials, quantity }) => {
   return rows;
 };
 
-/** Warranty end for a sale on `soldAt`: the day before the same date `months` later. */
-const warrantyEnd = (soldAt, months) => (months > 0 ? toDate(dayjs(soldAt).add(months, "month").subtract(1, "day")) : null);
-
-/** Sold: link to the invoice and customer, start the warranty. */
-const markSold = async (tx, rows, { invoiceId, customerId, soldAt, warrantyMonths }) => {
-  await tx.serialNumber.updateMany({
-    where: { id: { in: rows.map((r) => r.id) } },
-    data: { status: "sold", invoiceId, customerId: customerId || null, soldAt: dayjs(soldAt).toISOString(), warrantyUntil: warrantyEnd(soldAt, warrantyMonths) },
+/**
+ * Sold: link to the invoice and customer, start the warranty.
+ * warrantyUntil: the last day ("YYYY-MM-DD" or null), or a function unit → last day (an edited sale's units keep theirs).
+ */
+const markSold = async (tx, rows, { invoiceId, customerId, soldAt, warrantyUntil }) => {
+  const byEnd = new Map();
+  rows.forEach((r) => {
+    const end = (typeof warrantyUntil === "function" ? warrantyUntil(r) : warrantyUntil) || null;
+    if (!byEnd.has(end)) byEnd.set(end, []);
+    byEnd.get(end).push(r.id);
   });
+  for (const [end, ids] of byEnd) {
+    await tx.serialNumber.updateMany({
+      where: { id: { in: ids } },
+      data: { status: "sold", invoiceId, customerId: customerId || null, soldAt: dayjs(soldAt).toISOString(), warrantyUntil: end ? toDate(end) : null },
+    });
+  }
 };
 
 /** Back in stock (customer return, deleted sale, deleted adjustment). */
@@ -255,7 +263,6 @@ module.exports = {
   logEvents,
   addSerials,
   takeSerials,
-  warrantyEnd,
   markSold,
   backInStock,
   markGone,

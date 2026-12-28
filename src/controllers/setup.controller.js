@@ -5,6 +5,7 @@ const { r2, tenant } = require("../utils/helperFunction");
 const { nextCounter } = require("../utils/stock/stockWork");
 const { ensureStarter } = require("../utils/platform");
 const { isShopType, cleanText } = require("../utils/shopTypes");
+const { usesWarranty, readTerms } = require("../utils/warrantyTerms");
 const { cleanMethodIds } = require("../utils/stock/constants");
 const { standardUnit } = require("../utils/units");
 
@@ -138,10 +139,10 @@ const money = (v, label) => {
 
 /**
  * Save what the owner kept in the setup assistant.
- * Body: { shopType?, useVariants?, useSerials?, useUnitConversion?, useSubCategories?, useExpiry?, allowDue?, useInstallment?, payMethodIds?, units: [{ name, code }], categories: [name], brands: [name],
+ * Body: { shopType?, useVariants?, useSerials?, useWarranty?, useUnitConversion?, useSubCategories?, useExpiry?, allowDue?, useInstallment?, payMethodIds?, units: [{ name, code }], categories: [name], brands: [name],
  *         subCategories: [{ name, category }] (only kept while the shop option is on),
  *         expenseCategories: [name], suppliers: [{ name, phone }],
- *         products: [{ name, category, subCategory, brand, unit, purchasePrice, sellingPrice, trackSerial, warrantyMonths }] }
+ *         products: [{ name, category, subCategory, brand, unit, purchasePrice, sellingPrice, trackSerial, warrantyMonths }] } (a warranty needs no IMEI)
  * Products point at units / categories / brands by name (from the lists above or already in the shop).
  */
 exports.applySetup = async (req, res, next) => {
@@ -161,7 +162,7 @@ exports.applySetup = async (req, res, next) => {
       if (!name) throw apiError.badRequest(`Product ${i + 1}: enter a name`);
       const purchasePrice = money(p.purchasePrice, name);
       const sellingPrice = money(p.sellingPrice, name);
-      const warrantyMonths = parseInt(p.warrantyMonths, 10);
+      const { months: warrantyMonths } = readTerms({ months: Math.max(0, parseInt(p.warrantyMonths, 10) || 0) });
       return {
         name,
         unit: cleanText(p.unit, 80),
@@ -171,7 +172,7 @@ exports.applySetup = async (req, res, next) => {
         purchasePrice,
         sellingPrice,
         trackSerial: !!p.trackSerial,
-        warrantyMonths: Number.isFinite(warrantyMonths) && warrantyMonths > 0 ? Math.min(warrantyMonths, 120) : null,
+        warrantyMonths: warrantyMonths || null,
       };
     });
 
@@ -182,6 +183,7 @@ exports.applySetup = async (req, res, next) => {
         if (b.shopType) data.shopType = b.shopType;
         if (b.useVariants !== undefined) data.useVariants = !!b.useVariants;
         if (b.useSerials !== undefined) data.useSerials = !!b.useSerials;
+        if (b.useWarranty !== undefined && b.useWarranty !== null) data.useWarranty = !!b.useWarranty;
         if (b.useUnitConversion !== undefined) data.useUnitConversion = !!b.useUnitConversion;
         if (b.useSubCategories !== undefined) data.useSubCategories = !!b.useSubCategories;
         if (b.useExpiry !== undefined) data.useExpiry = !!b.useExpiry;
@@ -230,7 +232,7 @@ exports.applySetup = async (req, res, next) => {
               purchasePrice: p.purchasePrice,
               sellingPrice: p.sellingPrice,
               trackSerial: p.trackSerial && store.useSerials,
-              warrantyMonths: p.trackSerial && store.useSerials ? p.warrantyMonths : null,
+              warrantyMonths: usesWarranty(store) ? p.warrantyMonths : null,
               createdById: req.user.id,
             },
           });

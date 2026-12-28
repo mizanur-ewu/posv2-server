@@ -337,7 +337,11 @@ model Store {
   receiptTerms         String? // terms and conditions printed at the bottom of sales receipts, as typed (one per line)
   logo                 String? // "/uploads/logo/<storeId>/<file>" (src/utils/uploads.js), shown in the app and on receipts
   useVariants          Boolean               @default(false) // products can have variants (size, colour …)
-  useSerials           Boolean               @default(false) // products can track IMEI / serial numbers and warranty
+  useSerials           Boolean               @default(false) // products can track IMEI / serial numbers
+  useWarranty          Boolean? // products can have a warranty (with or without IMEI); null = same as useSerials (shops from before the switch)
+  receiptWarranty      Boolean               @default(true) // print the warranty on the sales receipt
+  sellerWarranty       Boolean               @default(true) // every seller may change the warranty of a sale; false = only the Admin role
+  receiptBarcode       Boolean               @default(false) // print the invoice number as a barcode at the bottom of the receipt
   useUnitConversion    Boolean               @default(false) // buy / sell in other standard units of the same kind (kg ↔ gram, dozen ↔ pcs)
   useSubCategories     Boolean               @default(false) // products can have a sub category under their category
   useExpiry            Boolean               @default(true) // stock lots can have an expiry date (expiry report, expiring alerts, "Expired" adjustment)
@@ -598,6 +602,8 @@ model Product {
   trackSerial    Boolean        @default(false) // one serial per unit, entered at stock entry, scanned at sale
   serialType     String         @default("imei") // trackSerial: "imei", "imei2" (two IMEIs per device) or "serial"; any code of 4+ characters
   warrantyMonths Int? // 0 / null = no warranty
+  warrantyDays   Int? // a warranty counted in days (7 days replacement); used instead of warrantyMonths
+  warrantyBy     String? // who gives it: "company" | "shop"
   warrantyNote   String? // e.g. "Brand warranty, service centre only"
   createdById    String
   storeId        String
@@ -1075,6 +1081,14 @@ model InvoiceDetails {
   saleFactor       Decimal?     @db.Decimal(18, 6) // 1 sale unit = this many product units
   saleQty          Decimal?     @db.Decimal(14, 3) // this row's share, in the sale unit
   salePrice        Decimal?     @db.Decimal(18, 6) // price per sale unit (72/kg sold by the gram = 0.072)
+  // the warranty given with this sale (src/utils/warrantyTerms.js): later changes of the product don't touch it.
+  // warrantyMonths and warrantyDays both null = sold before this was saved: the product's warranty is shown; 0 = none
+  warrantyMonths   Int?
+  warrantyDays     Int?
+  warrantyBy       String? // "company" | "shop"
+  warrantyNote     String?
+  warrantyUntil    DateTime?    @db.Date // last day
+  warrantyChanged  Boolean      @default(false) // the seller gave another warranty than the product's
   storeId          String
   companyId        String
   invoice          SalesInvoice @relation(fields: [salesInvoiceId], references: [id], onDelete: Cascade)
@@ -1228,6 +1242,10 @@ model WarrantyClaim {
   note                String?
   replacementSerialId String? // status replaced: the unit the customer got
   replacedVia         String? // shop | supplier | brand
+  // a claim on a product without IMEI is tied to its sale by invoiceId + productId (serialId is null)
+  warrantyUntil       DateTime?   @db.Date // the warranty end when it was taken in
+  replacementRef      String? // without IMEI, given from shop stock: the stock adjustment (warranty_replacement loss)
+  faultySentDate      DateTime?   @db.Date // without IMEI, replaced: the day the faulty unit went back to the supplier
   createdById         String
   storeId             String
   companyId           String

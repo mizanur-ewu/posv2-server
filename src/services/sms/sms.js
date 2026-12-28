@@ -66,15 +66,17 @@ const TEMPLATES = {
     payment: "{shop}: received Tk {amount} from {customer}. Your due now: Tk {due}. Thank you.",
     due_reminder: "Dear {customer}, your due at {shop} is Tk {due}. Please pay at your convenience. Thank you.",
     daily_summary: "{shop} {date}: sales Tk {sales} ({invoices} invoices), cash in Tk {cash}, expenses Tk {expense}, new due Tk {due}.",
+    warranty_ready: "Dear {customer}, your {product} is ready at {shop}. Please come by whenever it suits you. Slip {claim}. Thank you for waiting.",
   },
   bn: {
     sale: "{shop}-এ কেনাকাটার জন্য ধন্যবাদ। ইনভয়েস {invoice}: {amount} টাকা। জমা {paid}, বাকি {due} টাকা।",
     payment: "{shop}: {customer} থেকে {amount} টাকা পাওয়া গেছে। এখন বাকি {due} টাকা। ধন্যবাদ।",
     due_reminder: "প্রিয় {customer}, {shop}-এ আপনার বাকি {due} টাকা। সুবিধামতো পরিশোধ করুন। ধন্যবাদ।",
     daily_summary: "{shop} {date}: বিক্রি {sales} টাকা ({invoices} ইনভয়েস), নগদ জমা {cash}, খরচ {expense}, নতুন বাকি {due} টাকা।",
+    warranty_ready: "প্রিয় {customer}, আপনার {product} তৈরি। সুবিধামতো {shop} এসে নিয়ে যাবেন। স্লিপ {claim}। আন্তরিক ধন্যবাদ।",
   },
 };
-const EVENT_KEYS = ["sale", "payment", "due_reminder", "daily_summary"];
+const EVENT_KEYS = ["sale", "payment", "due_reminder", "daily_summary", "warranty_ready"];
 /** Products in the sale SMS: none, names (with quantity) on one line, or one line per product with price. */
 const SALE_ITEMS = ["none", "names", "details"];
 
@@ -84,7 +86,7 @@ const shopSmsSettings = (store) => {
   const language = s.language === "bn" ? "bn" : "en";
   return {
     language,
-    events: { sale: false, payment: false, daily_summary: false, ...(s.events || {}), due_reminder: true },
+    events: { sale: false, payment: false, daily_summary: false, warranty_ready: false, ...(s.events || {}), due_reminder: true },
     templates: Object.fromEntries(EVENT_KEYS.map((k) => [k, (s.templates && s.templates[k]) || TEMPLATES[language][k]])),
     customTemplates: s.templates || {},
     ownerPhone: s.ownerPhone || "",

@@ -5,6 +5,7 @@ const { takeSerials, markSold, backInStock, checkUnnamed, logEvents, normSerial 
 const { postAdjustment } = require("./adjustment");
 const { CASH } = require("./constants");
 const { loadConverter } = require("../units");
+const { NO_WARRANTY, usesWarranty, readTerms, termsOfProduct, sameTerms, endOf, lineTerms, lineColumns } = require("../warrantyTerms");
 
 const recalcDue = (inv) => r2(inv.totalAmount - inv.returnedAmount - (inv.totalPaid - inv.refundedAmount));
 
@@ -34,6 +35,10 @@ const checkMethods = async (tx, ids) => {
  * replace: { id, invoiceNo, paidLater } – an edited POS sale is written back into its own invoice (same number,
  * date and seller) instead of a new one; updateInvoice has already put its old goods back. paidLater: due
  * collected after the sale, which stays and counts as paid.
+ *
+ * Warranty: every line keeps the terms it was sold with. lines[].warranty = { months, days, by, note } is what the seller
+ * gave instead of the product's (POS only); absent = the product's, or for an edited sale what the line already had
+ * (replace.terms by SKU, replace.unitEnds by IMEI unit). warrantyFixed: this user may not change it.
  */
 const createInvoice = async (work, payload) => {
   const { tx, ctx } = work;
@@ -59,6 +64,7 @@ const createInvoice = async (work, payload) => {
     allowDue = true,
     replace = null,
     keep = null, // { invoiceNo, soldById } of the invoice this one replaces (an edited sales return)
+    warrantyFixed = false,
   } = payload;
   const paidLater = r2(replace?.paidLater || 0);
   const lines = (Array.isArray(rawLines) ? rawLines : []).filter(Boolean);
@@ -75,6 +81,21 @@ const createInvoice = async (work, payload) => {
   await work.loadSkus(lines.map((l) => l.skuId));
   // lines sold in another standard unit (shop option "unit conversion"): { saleUnitCode, saleQty, salePrice? }
   const conv = lines.some((l) => l.saleUnitCode) ? await loadConverter(tx, ctx.storeId, fail) : null;
+
+  const store = await tx.store.findUnique({ where: { id: ctx.storeId }, select: { useWarranty: true, useSerials: true } });
+  const withWarranty = usesWarranty(store);
+  const when = soldDate ? dayjs(soldDate) : dayjs();
+  /** The warranty a line is sold with: { terms, until, changed, asBefore } (asBefore: an edited sale's line, not touched). */
+  const warrantyOf = (ln, sku) => {
+    const product = work.product(sku.productId);
+    const usual = withWarranty ? termsOfProduct(product) : { ...NO_WARRANTY };
+    const had = replace?.terms?.get(sku.id) || null;
+    const base = had || { ...usual, changed: false };
+    const given = channel === "pos" && ln.warranty && (withWarranty || had) ? readTerms(ln.warranty) : null;
+    if (!given || sameTerms(given, base)) return { terms: base, until: had ? had.until : endOf(when, base), changed: !!base.changed, asBefore: !!had };
+    if (warrantyFixed) fail(`${work.pName(sku.productId)}: only an Admin can change the warranty in this shop`);
+    return { terms: given, until: endOf(when, given), changed: !sameTerms(given, usual), asBefore: false };
+  };
 
   // 1) allocate every SKU line before touching anything
   const pending = new Map();
@@ -113,21 +134,21 @@ const createInvoice = async (work, payload) => {
       if (picks) picks.forEach((p) => pending.set(p.lot.id, r3((pending.get(p.lot.id) || 0) + p.q)));
     }
     if (!picks) fail(`Not enough stock for ${work.pName(sku.productId)} @ ${sku.sellingPrice}`);
-    return { ln, sku, picks, su };
+    return { ln, sku, picks, su, warranty: warrantyOf(ln, sku) };
   });
 
   // IMEI / serial products: the units sold may be named on the line (IMEI is optional); units without one
   // must be units that have no IMEI in the register
   const serialRows = [];
   const unnamed = new Map();
-  for (const { ln, sku } of plan) {
+  for (const { ln, sku, warranty } of plan) {
     const product = work.product(sku.productId);
     if (!product?.trackSerial) continue;
     if (issue) fail(`${work.pName(product.id)} has IMEI / serial numbers: sell it from POS, not through a sales out`);
     const rows = await takeSerials(tx, ctx, { product: { ...product, name: work.pName(product.id) }, serials: ln.serials, quantity: ln.quantity });
     const twice = rows.find((r) => serialRows.some((s) => s.rows.some((x) => x.id === r.id)));
     if (twice) fail(`IMEI / serial ${twice.serial} is on two lines of this bill`);
-    if (rows.length) serialRows.push({ rows, product });
+    if (rows.length) serialRows.push({ rows, warranty });
     unnamed.set(product.id, (unnamed.get(product.id) || 0) + Number(ln.quantity) - rows.length);
   }
   for (const [productId, n] of unnamed) await checkUnnamed(work, productId, n);
@@ -136,7 +157,7 @@ const createInvoice = async (work, payload) => {
   const details = [];
   let subtotal = 0;
   let lineDiscounts = 0;
-  plan.forEach(({ ln, sku, picks, su }) => {
+  plan.forEach(({ ln, sku, picks, su, warranty }) => {
     const unitPrice = r2(ln.unitPrice ?? sku.sellingPrice);
     const lineQty = r3(ln.quantity);
     // the line's amount (in the unit it was sold in), shared over its lots by quantity: the last lot takes the rest,
@@ -173,6 +194,7 @@ const createInvoice = async (work, payload) => {
         discountAmount: share,
         total: r2(gross - share),
         returnedQuantity: 0,
+        ...lineColumns(warranty.terms, warranty.until, warranty.changed),
       });
       subtotal += gross;
       lineDiscounts += share;
@@ -185,7 +207,6 @@ const createInvoice = async (work, payload) => {
     work.recalc(sku.id);
   });
 
-  const when = soldDate ? dayjs(soldDate) : dayjs();
   const inv = {
     subtotal: r2(subtotal),
     vatPercent: Number(vatPercent) || 0,
@@ -250,6 +271,9 @@ const createInvoice = async (work, payload) => {
   inv.changeReturned = r2(Math.max(0, paidTotal - billNow));
   inv.totalDue = recalcDue(inv);
 
+  // units that stay on an edited sale keep their own end date, unless the seller changed the line's warranty
+  const unitEnd = (warranty) => (row) => (warranty.asBefore && replace?.unitEnds?.has(row.id) ? replace.unitEnds.get(row.id) : warranty.until);
+
   if (replace) {
     const updated = await tx.salesInvoice.update({
       where: { id: replace.id },
@@ -262,8 +286,8 @@ const createInvoice = async (work, payload) => {
       },
       include: { details: { orderBy: { line: "asc" } }, payments: { orderBy: { line: "asc" } } },
     });
-    for (const { rows, product } of serialRows) {
-      await markSold(tx, rows, { invoiceId: updated.id, customerId: soldToId, soldAt: when, warrantyMonths: product.warrantyMonths || 0 });
+    for (const { rows, warranty } of serialRows) {
+      await markSold(tx, rows, { invoiceId: updated.id, customerId: soldToId, soldAt: when, warrantyUntil: unitEnd(warranty) });
     }
     await logUnnamed(tx, ctx, unnamed, updated, dayjs(), " (sale edited)");
     return updated;
@@ -290,8 +314,8 @@ const createInvoice = async (work, payload) => {
     },
     include: { details: { orderBy: { line: "asc" } }, payments: { orderBy: { line: "asc" } } },
   });
-  for (const { rows, product } of serialRows) {
-    await markSold(tx, rows, { invoiceId: created.id, customerId: soldToId, soldAt: when, warrantyMonths: product.warrantyMonths || 0 });
+  for (const { rows, warranty } of serialRows) {
+    await markSold(tx, rows, { invoiceId: created.id, customerId: soldToId, soldAt: when, warrantyUntil: warranty.until });
   }
   await logEvents(tx, ctx, serialRows.flatMap(({ rows }) => rows.map((r) => ({ serialId: r.id, productId: r.productId, type: "sold", refNo: created.invoiceNo, invoiceId: created.id, at: when }))));
   await logUnnamed(tx, ctx, unnamed, created, when);
@@ -306,11 +330,17 @@ const logUnnamed = (tx, ctx, unnamed, invoice, when, note = "") =>
     [...unnamed].filter(([, n]) => n > 0).map(([productId, n]) => ({ productId, type: "sold_without_imei", refNo: invoice.invoiceNo, invoiceId: invoice.id, note: `${n} unit(s) sold without IMEI (old stock)${note}`, at: when })),
   );
 
+/** Claims that hold their sale: still open, or the customer got another unit. */
+const HOLDING_CLAIMS = ["received", "at_service", "ready", "replaced"];
+const OPEN_CLAIMS = ["received", "at_service", "ready"];
+
 /**
- * Why a sale's IMEI units hold it (it can't be edited or deleted), or null: a unit was replaced under warranty,
- * or has an open / replaced warranty claim. Undoing the sale would undo the warranty work too.
+ * Why warranty work holds a sale (it can't be edited or deleted), or null: an IMEI unit was replaced under warranty, or
+ * a unit (with or without IMEI) has an open / replaced warranty claim. Undoing the sale would undo that work too.
  */
 const warrantyLock = async (client, where, invoiceId) => {
+  const noImei = await client.warrantyClaim.findFirst({ where: { ...where, invoiceId, serialId: null, productId: { not: null }, status: { in: HOLDING_CLAIMS } }, select: { claimNo: true, productName: true } });
+  if (noImei) return `${noImei.productName} has warranty claim ${noImei.claimNo}`;
   const units = await client.serialNumber.findMany({ where: { ...where, invoiceId }, select: { id: true, serial: true, replacedFromId: true, replacedById: true } });
   if (!units.length) return null;
   // the unit given for a faulty one holds the sale of that faulty unit, not a later sale of its own
@@ -318,7 +348,7 @@ const warrantyLock = async (client, where, invoiceId) => {
   const hit = units.find((u) => u.replacedById || (u.replacedFromId && units.some((x) => x.id === u.replacedFromId)));
   if (hit) return `IMEI ${hit.serial} was replaced under warranty`;
   const claim = await client.warrantyClaim.findFirst({
-    where: { ...where, serialId: { in: units.map((u) => u.id) }, status: { in: ["received", "at_service", "ready", "replaced"] } },
+    where: { ...where, serialId: { in: units.map((u) => u.id) }, status: { in: HOLDING_CLAIMS } },
     select: { claimNo: true, serial: true },
   });
   return claim ? `IMEI ${claim.serial} has warranty claim ${claim.claimNo}` : null;
@@ -400,7 +430,14 @@ const updateInvoice = async (work, invoiceId, payload) => {
     if (lot) lot.soldQuantity = r3(Math.max(0, lot.soldQuantity - d.salesQuantity));
     work.recalc(d.stockSummaryId);
   });
-  const before = await tx.serialNumber.findMany({ where: { ...work.where, invoiceId, status: "sold" }, select: { id: true, productId: true } });
+  const before = await tx.serialNumber.findMany({ where: { ...work.where, invoiceId, status: "sold" }, select: { id: true, productId: true, warrantyUntil: true } });
+  // the warranty the sale was made with stays on it (by SKU: a bill has one line per SKU), whatever the product says now
+  await work.loadProducts();
+  const terms = new Map();
+  inv.details.forEach((d) => {
+    if (terms.has(d.stockSummaryId)) return;
+    terms.set(d.stockSummaryId, lineTerms(d, work.product(d.productId), inv.soldDate, before.find((u) => u.productId === d.productId) || null));
+  });
   await backInStock(tx, { ...work.where, invoiceId, status: "sold" });
   await tx.invoiceDetails.deleteMany({ where: { salesInvoiceId: inv.id } });
   await tx.customerPayment.deleteMany({ where: { salesInvoiceId: inv.id, dueCollection: false } });
@@ -412,7 +449,7 @@ const updateInvoice = async (work, invoiceId, payload) => {
     wholeTaka: true,
     soldDate: inv.soldDate,
     remark: inv.remark,
-    replace: { id: inv.id, invoiceNo: inv.invoiceNo, soldById: inv.soldById, paidLater, keptUnits: new Set(inv.details.filter((d) => d.saleUnitCode).map((d) => `${d.stockSummaryId}|${d.saleUnitCode}`)) },
+    replace: { id: inv.id, invoiceNo: inv.invoiceNo, soldById: inv.soldById, paidLater, keptUnits: new Set(inv.details.filter((d) => d.saleUnitCode).map((d) => `${d.stockSummaryId}|${d.saleUnitCode}`)), terms, unitEnds: new Map(before.map((u) => [u.id, u.warrantyUntil || null])) },
   });
   // history: units taken off the sale are back in stock, units added are sold
   const after = await tx.serialNumber.findMany({ where: { ...work.where, invoiceId, status: "sold" }, select: { id: true, productId: true } });
@@ -469,7 +506,20 @@ const lineProductOf = async (client, where, unit) => {
 
 /** A unit with an open or replaced warranty claim comes back as defective unless the user says it is good. */
 const hasWarrantyIssue = async (client, where, serialId) =>
-  !!(await client.warrantyClaim.findFirst({ where: { ...where, serialId, status: { in: ["received", "at_service", "ready", "replaced"] } }, select: { id: true } }));
+  !!(await client.warrantyClaim.findFirst({ where: { ...where, serialId, status: { in: HOLDING_CLAIMS } }, select: { id: true } }));
+
+/**
+ * Units of a product the customer still has from a sale that have no IMEI: sold − returned, less the units that are
+ * in the IMEI register. Claims on a product without IMEI are counted against these.
+ */
+const unitsWithoutImei = async (client, where, { invoiceId, productId }) => {
+  const lines = await client.invoiceDetails.findMany({ where: { ...where, salesInvoiceId: invoiceId, productId }, select: { salesQuantity: true, returnedQuantity: true } });
+  const left = lines.reduce((a, d) => a + d.salesQuantity - d.returnedQuantity, 0);
+  const units = await client.serialNumber.findMany({ where: { ...where, invoiceId, status: "sold" }, select: { id: true, productId: true, replacedFromId: true } });
+  let named = 0;
+  for (const u of units) if ((await lineProductOf(client, where, u)) === productId) named += 1;
+  return Math.max(0, Math.ceil(r3(left - named) - 0.0005));
+};
 
 /**
  * A return is made against invoice lines. Stock goes back to the SAME lot. The amount is
@@ -581,7 +631,7 @@ const createReturn = async (work, { invoiceId, lines = [], paymentMethodId, reas
       }
     }
     // a claim still open on a unit that came back is over: the customer got the money, not the repair
-    const open = await tx.warrantyClaim.findMany({ where: { ...work.where, serialId: { in: ids }, status: { in: ["received", "at_service", "ready"] } } });
+    const open = await tx.warrantyClaim.findMany({ where: { ...work.where, serialId: { in: ids }, status: { in: OPEN_CLAIMS } } });
     for (const c of open) {
       await tx.warrantyClaim.update({
         where: { id: c.id },
@@ -590,6 +640,19 @@ const createReturn = async (work, { invoiceId, lines = [], paymentMethodId, reas
       events.push({ serialId: c.serialId, productId: c.productId, type: "claim_status", refNo: c.claimNo, claimId: c.id, note: "rejected" });
     }
     await logEvents(tx, ctx, events);
+  }
+
+  // products without IMEI: a claim still open on more units than the customer has left is over too (the last ones first)
+  for (const productId of new Set(rows.map((r) => r.productId))) {
+    const open = await tx.warrantyClaim.findMany({ where: { ...work.where, invoiceId: inv.id, productId, serialId: null, status: { in: OPEN_CLAIMS } }, orderBy: { createdAt: "desc" } });
+    if (!open.length) continue;
+    const held = await unitsWithoutImei(tx, work.where, { invoiceId: inv.id, productId });
+    for (const c of open.slice(0, Math.max(0, open.length - held))) {
+      await tx.warrantyClaim.update({
+        where: { id: c.id },
+        data: { status: "rejected", deliveredDate: toDate(today()), note: [c.note, `Closed: the sale was returned (${returnNo})`].filter(Boolean).join(" · ").slice(0, 1000) },
+      });
+    }
   }
 
   // never more than what is left of the invoice; when the last unit comes back, all that is left of it
@@ -629,6 +692,8 @@ const createReturn = async (work, { invoiceId, lines = [], paymentMethodId, reas
 };
 
 module.exports = {
+  OPEN_CLAIMS,
+  unitsWithoutImei,
   warrantyLock,
   updateInvoice,
   invoiceEditBlockReason,

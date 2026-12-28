@@ -2,6 +2,7 @@ const { r2, r3, r6, indexBy } = require("./helperFunction");
 const { lotAvailable } = require("./stock/stockWork");
 const { issueSkuSummary } = require("./stock/dealer");
 const { invoiceDeleteBlockReason, invoiceEditBlockReason } = require("./stock/sales");
+const { lineTerms } = require("./warrantyTerms");
 
 /**
  * Builds the response shapes the frontend works with (product names, units, customer names …
@@ -69,6 +70,9 @@ const loadLookups = async (client, storeId, { lots = false, people = true, openL
       productName: L.fullName(p),
       trackSerial: !!p?.trackSerial,
       warrantyMonths: p?.warrantyMonths || 0,
+      warrantyDays: p?.warrantyDays || 0,
+      warrantyBy: p?.warrantyBy || null,
+      warrantyNote: p?.warrantyNote || null,
       unit: L.units.get(p?.unitId)?.name || "",
       unitCode: L.units.get(p?.unitId)?.code || null, // standard unit (unit conversion), e.g. kg
       category: L.categories.get(p?.categoryId)?.name || null,
@@ -150,17 +154,17 @@ const numberMaps = async (client, { issueIds = [], orderIds = [] }) => {
 };
 
 /**
- * Sales whose IMEI units hold them (no edit / delete): a unit replaced under warranty, or an open / replaced
- * claim. invoiceId → reason. Read per shop (few rows), not per invoice. The server checks again on save (warrantyLock).
+ * Sales that warranty work holds (no edit / delete): an IMEI unit replaced under warranty, or an open / replaced
+ * claim, with or without IMEI. invoiceId → reason. Read per shop (few rows), not per invoice. The server checks again on save (warrantyLock).
  */
 const warrantyLocks = async (client, storeId) => {
   if (!storeId) return new Map();
   const [units, claims] = await Promise.all([
     client.serialNumber.findMany({ where: { storeId, invoiceId: { not: null }, OR: [{ replacedFromId: { not: null } }, { replacedById: { not: null } }] }, select: { id: true, invoiceId: true, serial: true, replacedFromId: true, replacedById: true } }),
-    client.warrantyClaim.findMany({ where: { storeId, invoiceId: { not: null }, status: { in: ["received", "at_service", "ready", "replaced"] } }, select: { invoiceId: true, serial: true, claimNo: true } }),
+    client.warrantyClaim.findMany({ where: { storeId, invoiceId: { not: null }, status: { in: ["received", "at_service", "ready", "replaced"] } }, select: { invoiceId: true, serialId: true, serial: true, productName: true, claimNo: true } }),
   ]);
   const map = new Map();
-  claims.forEach((c) => map.set(c.invoiceId, `IMEI ${c.serial} has warranty claim ${c.claimNo}`));
+  claims.forEach((c) => map.set(c.invoiceId, `${c.serialId ? `IMEI ${c.serial}` : c.productName} has warranty claim ${c.claimNo}`));
   // a replacement unit sold again later (it came back good) doesn't hold that later sale: see warrantyLock
   const saleOf = new Map(units.map((u) => [u.id, u.invoiceId]));
   units.forEach((u) => (u.replacedById || saleOf.get(u.replacedFromId) === u.invoiceId) && map.set(u.invoiceId, `IMEI ${u.serial} was replaced under warranty`));
@@ -256,7 +260,11 @@ const invoiceViews = async (client, L, invoices, { withDetails = false, withLock
       v.details = details.map((d) => {
         const sku = L.skus.get(d.stockSummaryId);
         const lot = lots.get(d.stockDetailsId);
-        return { ...d, ...L.pInfo(d.productId), sku: sku?.sku, skuDiscount: L.skuDiscount(sku), lotNo: lot?.seq, expiryDate: lot?.expiryDate, units: unitsOf.get(d.id).map(unitView) };
+        const units = unitsOf.get(d.id).map(unitView);
+        // the warranty of the sale itself, not the product's of today (that one only for sales from before it was saved)
+        const w = lineTerms(d, L.products.get(d.productId), inv.soldDate, units[0] || null);
+        const warranty = { warrantyMonths: w.months, warrantyDays: w.days, warrantyBy: w.by, warrantyNote: w.note, warrantyUntil: w.until, warrantyChanged: w.changed };
+        return { ...d, ...L.pInfo(d.productId), ...warranty, sku: sku?.sku, skuDiscount: L.skuDiscount(sku), lotNo: lot?.seq, expiryDate: lot?.expiryDate, units };
       });
       // grouped by SKU for printing (and by the unit it was sold in: 500 gram × 72/kg)
       const g = {};
@@ -275,6 +283,11 @@ const invoiceViews = async (client, L, invoices, { withDetails = false, withLock
           skuDiscount: d.skuDiscount,
           unitPrice: d.unitPrice,
           warrantyMonths: d.warrantyMonths || 0,
+          warrantyDays: d.warrantyDays || 0,
+          warrantyBy: d.warrantyBy,
+          warrantyNote: d.warrantyNote,
+          lineUntil: d.warrantyUntil,
+          warrantyChanged: d.warrantyChanged,
           quantity: 0,
           discount: 0,
           total: 0,
@@ -294,7 +307,7 @@ const invoiceViews = async (client, L, invoices, { withDetails = false, withLock
         g[k].returned = r3(g[k].returned + d.returnedQuantity);
       });
       // IMEI / serials sold on this invoice (still sold = not returned), listed under their line
-      v.grouped = Object.values(g).map((x) => ({ ...x, serials: x.units.map((u) => u.serial), warrantyUntil: x.units[0]?.warrantyUntil || null }));
+      v.grouped = Object.values(g).map(({ lineUntil, ...x }) => ({ ...x, serials: x.units.map((u) => u.serial), warrantyUntil: x.units[0]?.warrantyUntil || lineUntil || null }));
       v.payments = (inv.payments || []).map((p) => ({ ...p, method: L.method(p.paymentMethodId) }));
       v.returns = returns.filter((r) => r.invoiceId === inv.id);
     }

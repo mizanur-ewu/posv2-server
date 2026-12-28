@@ -126,7 +126,7 @@ class StockWork {
     if (!this._products) {
       const list = await this.tx.product.findMany({
         where: this.where,
-        select: { id: true, name: true, code: true, unitId: true, purchasePrice: true, sellingPrice: true, vatPercent: true, parentId: true, variantName: true, hasVariants: true, trackSerial: true, serialType: true, warrantyMonths: true },
+        select: { id: true, name: true, code: true, unitId: true, purchasePrice: true, sellingPrice: true, vatPercent: true, parentId: true, variantName: true, hasVariants: true, trackSerial: true, serialType: true, warrantyMonths: true, warrantyDays: true, warrantyBy: true, warrantyNote: true },
       });
       this._products = indexBy(list);
     }

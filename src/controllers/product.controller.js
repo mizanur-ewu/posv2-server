@@ -3,6 +3,7 @@ const { logger } = require("../utils/logger");
 const { prisma } = require("../config/db");
 const apiError = require("../utils/apiError");
 const { r2, r3, tenant, ctxOf } = require("../utils/helperFunction");
+const { readTerms } = require("../utils/warrantyTerms");
 const { stockTransaction, nextCounter } = require("../utils/stock/stockWork");
 const { createStock } = require("../utils/stock/stockEntry");
 const { standardUnit } = require("../utils/units");
@@ -105,10 +106,19 @@ const subCategoryFor = async (req, categoryId, existing) => {
   return String(given);
 };
 
+/** The product's warranty from the body. What the form didn't send stays as it is. */
+const warrantyFields = (b, existing) => {
+  const or = (v, old) => (v === undefined ? old : v);
+  const months = or(b.warrantyMonths, existing?.warrantyMonths);
+  const days = b.warrantyDays === undefined && Number(months) > 0 ? null : or(b.warrantyDays, existing?.warrantyDays);
+  const t = readTerms({ months, days, by: or(b.warrantyBy, existing?.warrantyBy), note: or(b.warrantyNote, existing?.warrantyNote) });
+  return { warrantyMonths: t.months || null, warrantyDays: t.days || null, warrantyBy: t.by, warrantyNote: t.note };
+};
+
 /** Validated product fields from the body (shared by create and update). `existing`: the product being edited. */
 const productFields = async (req, existing) => {
   const existingId = existing?.id;
-  const { name, barcode, categoryId, brandId, unitId, vatPercent, purchasePrice, sellingPrice, status, trackSerial, warrantyMonths, warrantyNote } = req.body;
+  const { name, barcode, categoryId, brandId, unitId, vatPercent, purchasePrice, sellingPrice, status, trackSerial } = req.body;
   const where = { storeId: req.storeId };
   const clean = {
     name: String(name || "").trim(),
@@ -121,8 +131,7 @@ const productFields = async (req, existing) => {
     sellingPrice: r2(sellingPrice),
     status: status === "inactive" ? "inactive" : "active",
     trackSerial: !!trackSerial,
-    warrantyMonths: Math.max(0, Math.min(120, parseInt(warrantyMonths, 10) || 0)) || null,
-    warrantyNote: warrantyNote ? String(warrantyNote).trim().slice(0, 200) : null,
+    ...warrantyFields(req.body, existing),
     // what identifies each unit: "imei", "imei2" (two IMEIs per device) or "serial" (any code of 4+ characters)
     serialType: ["imei", "imei2", "serial"].includes(req.body.serialType) ? req.body.serialType : existing?.serialType || "imei",
   };
@@ -138,7 +147,7 @@ const productFields = async (req, existing) => {
 };
 
 /** Fields every variant takes from its parent. */
-const SHARED = ["name", "categoryId", "subCategoryId", "brandId", "unitId", "vatPercent", "trackSerial", "serialType", "warrantyMonths", "warrantyNote"];
+const SHARED = ["name", "categoryId", "subCategoryId", "brandId", "unitId", "vatPercent", "trackSerial", "serialType", "warrantyMonths", "warrantyDays", "warrantyBy", "warrantyNote"];
 const shared = (p) => Object.fromEntries(SHARED.map((k) => [k, p[k]]));
 
 /** One variant line from the body: { id?, variantName, barcode, purchasePrice, sellingPrice, status, initialStock } */

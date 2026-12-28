@@ -49,7 +49,7 @@ const systemReason = (a) => {
   if (a.adjustmentType === "shortage") return "Shortages come from Sales Return and can only change there";
   if (a.adjustmentType === "defective") return "This defective unit came from a customer return. Send it back to the supplier from Defective units instead";
   if (a.adjustmentType === "warranty_replacement") return "This unit was given for a warranty claim. Send the faulty unit back to the supplier from Defective units instead";
-  if (a.origin) return "This is a defective IMEI unit sent back to the supplier, so it can't be changed";
+  if (a.origin) return "This is a defective unit sent back to the supplier, so it can't be changed";
   return null;
 };
 
@@ -285,12 +285,20 @@ const deleteAdjustment = async (work, id) => {
  * into a return to supplier, so the supplier owes its cost. A unit the supplier / brand already replaced
  * (no loss booked) only changes status. Each unit: status "supplier_returned" and a history row.
  * supplierId: optional, else the supplier of the stock entry the unit came in with.
+ * claimIds: faulty units without IMEI that were replaced under warranty, by their claim (same rules).
  */
-const returnDefective = async (work, { serials, supplierId, reason, date }) => {
+const returnDefective = async (work, { serials, claimIds, supplierId, reason, date }) => {
   const { tx, ctx } = work;
-  const list = cleanSerials(serials);
-  if (!list.length) fail("Scan or choose the defective IMEI(s) to send back");
+  const list = cleanSerials(serials || []);
+  const claimList = [...new Set((Array.isArray(claimIds) ? claimIds : []).filter((x) => typeof x === "string" && x))];
+  if (!list.length && !claimList.length) fail("Scan or choose the defective IMEI(s) to send back");
   await checkSupplier(work, supplierId);
+  const claims = claimList.length ? await tx.warrantyClaim.findMany({ where: { ...work.where, id: { in: claimList } } }) : [];
+  if (claims.length !== claimList.length) fail("Claim not found");
+  claims.forEach((c) => {
+    if (c.serialId || c.status !== "replaced" || !c.replacedVia) fail(`${c.claimNo}: only a replaced unit without IMEI is sent back this way`);
+    if (c.faultySentDate) fail(`${c.claimNo}: its faulty unit was already sent back`);
+  });
   const rows = await tx.serialNumber.findMany({ where: { ...work.where, ...byImei({ in: list }) } });
   for (const s of list) {
     const r = rows.find((x) => x.serial === s || x.serial2 === s);
@@ -301,6 +309,23 @@ const returnDefective = async (work, { serials, supplierId, reason, date }) => {
   const note = reason ? String(reason).trim().slice(0, 200) : "";
   const events = [];
   let credited = 0;
+  /** A booked loss becomes a return to this supplier, so the supplier owes its cost. */
+  const toSupplier = async (losses, supplier, what) => {
+    for (const a of losses) {
+      await tx.stockAdjustment.update({
+        where: { id: a.id },
+        data: {
+          adjustmentType: "supplier_return",
+          origin: a.adjustmentType,
+          supplierId: supplier,
+          date: toDate(when),
+          reason: [a.reason, `${what} sent back to supplier`, note].filter(Boolean).join(" · ").slice(0, 500),
+          updatedById: ctx.userId,
+        },
+      });
+      credited = r2(credited + a.amount);
+    }
+  };
   for (const r of rows) {
     let ref = null;
     const losses = r.adjustmentRef
@@ -310,27 +335,42 @@ const returnDefective = async (work, { serials, supplierId, reason, date }) => {
       const entry = r.stockId ? await tx.stock.findFirst({ where: { ...work.where, id: r.stockId }, select: { supplierId: true } }) : null;
       const supplier = supplierId || entry?.supplierId || null;
       if (!supplier) fail(`IMEI ${r.serial}: choose the supplier it goes back to`);
-      for (const a of losses) {
-        await tx.stockAdjustment.update({
-          where: { id: a.id },
-          data: {
-            adjustmentType: "supplier_return",
-            origin: a.adjustmentType,
-            supplierId: supplier,
-            date: toDate(when),
-            reason: [a.reason, `IMEI ${r.serial} sent back to supplier`, note].filter(Boolean).join(" · ").slice(0, 500),
-            updatedById: ctx.userId,
-          },
-        });
-        credited = r2(credited + a.amount);
-      }
+      await toSupplier(losses, supplier, `IMEI ${r.serial}`);
       ref = r.adjustmentRef;
     }
     await tx.serialNumber.update({ where: { id: r.id }, data: { status: "supplier_returned" } });
     events.push({ serialId: r.id, productId: r.productId, type: "sent_to_supplier", refNo: ref, note: note || null });
   }
   await logEvents(tx, ctx, events);
-  return { count: rows.length, credited };
+  if (claims.length) {
+    const suppliers = await faultySuppliers(tx, work.where, claims);
+    for (const c of claims) {
+      const losses = c.replacementRef ? await tx.stockAdjustment.findMany({ where: { ...work.where, refNo: c.replacementRef, adjustmentType: "warranty_replacement" } }) : [];
+      if (losses.length) {
+        const supplier = supplierId || suppliers.get(c.id) || null;
+        if (!supplier) fail(`${c.productName} (${c.claimNo}): choose the supplier it goes back to`);
+        await toSupplier(losses, supplier, "Faulty unit");
+      }
+      await tx.warrantyClaim.update({ where: { id: c.id }, data: { faultySentDate: toDate(when) } });
+    }
+  }
+  return { count: rows.length + claims.length, credited };
+};
+
+/** Supplier each faulty unit without IMEI came from: the stock entry of the lot it was sold from. claim id → supplier id. */
+const faultySuppliers = async (client, where, claims) => {
+  const map = new Map();
+  const mine = claims.filter((c) => c.invoiceId && c.productId);
+  if (!mine.length) return map;
+  const lines = await client.invoiceDetails.findMany({ where: { ...where, salesInvoiceId: { in: mine.map((c) => c.invoiceId) } }, select: { salesInvoiceId: true, productId: true, stockDetailsId: true }, orderBy: { line: "asc" } });
+  const lots = await client.stockDetails.findMany({ where: { id: { in: lines.map((l) => l.stockDetailsId) } }, select: { id: true, rootStockId: true } });
+  const stocks = await client.stock.findMany({ where: { ...where, id: { in: lots.map((l) => l.rootStockId).filter(Boolean) } }, select: { id: true, supplierId: true } });
+  mine.forEach((c) => {
+    const line = lines.find((l) => l.salesInvoiceId === c.invoiceId && l.productId === c.productId);
+    const entry = lots.find((l) => l.id === line?.stockDetailsId)?.rootStockId;
+    map.set(c.id, stocks.find((s) => s.id === entry)?.supplierId || null);
+  });
+  return map;
 };
 
 /* ------------------------------------------------------------------ */
@@ -440,6 +480,7 @@ module.exports = {
   postAdjustment,
   systemReason,
   returnDefective,
+  faultySuppliers,
   createAdjustment,
   adjustStockEntry,
   updateAdjustment,

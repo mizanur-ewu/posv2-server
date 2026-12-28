@@ -9,6 +9,7 @@ const { getPlatformSettings, loginTaken, checkUserLimit } = require("../utils/pl
 const smsService = require("../services/sms/sms");
 const { cleanPermissions, fullPermissions } = require("../utils/permissions");
 const { isShopType, cleanText } = require("../utils/shopTypes");
+const { usesWarranty } = require("../utils/warrantyTerms");
 const { shopMethodIds, cleanMethodIds } = require("../utils/stock/constants");
 const { addCoreUnits } = require("../utils/units");
 const { safeUser } = require("../utils/viewHelper");
@@ -31,6 +32,9 @@ const checkUnique = async (client, { email, phone }, exceptId) => {
   const taken = await loginTaken(client, { email, phone }, { exceptUserId: exceptId });
   if (taken) throw apiError.conflict(taken);
 };
+
+/** Warranty options as the app uses them (useWarranty never null: it follows the IMEI switch until the shop sets it). */
+const warrantyOptions = (store) => ({ useWarranty: usesWarranty(store), receiptWarranty: store.receiptWarranty, sellerWarranty: store.sellerWarranty, receiptBarcode: store.receiptBarcode });
 
 /* ---------------- meta / session ---------------- */
 /** Store, plan, master lists, users and roles – everything the app shell needs after sign in. */
@@ -61,7 +65,7 @@ exports.getMeta = async (req, res, next) => {
     return res.status(200).json({
       status: "success",
       data: {
-        store: { id: store.id, code: store.code, name: store.name, logo: store.logo, address: store.address, phone: store.phone, binNo: store.binNo, receiptSize: store.receiptSize, receiptTerms: store.receiptTerms, useVariants: store.useVariants, useSerials: store.useSerials, useUnitConversion: store.useUnitConversion, useSubCategories: store.useSubCategories, useExpiry: store.useExpiry, allowDue: store.allowDue, useInstallment: store.useInstallment, payMethodIds: shopMethodIds(store), shopType: store.shopType, district: store.district, thana: store.thana, setupPending: store.setupPending, smsBalance: store.smsBalance, companyId: store.companyId, companyName: store.company?.name, createdAt: store.createdAt },
+        store: { id: store.id, code: store.code, name: store.name, logo: store.logo, address: store.address, phone: store.phone, binNo: store.binNo, receiptSize: store.receiptSize, receiptTerms: store.receiptTerms, useVariants: store.useVariants, useSerials: store.useSerials, ...warrantyOptions(store), useUnitConversion: store.useUnitConversion, useSubCategories: store.useSubCategories, useExpiry: store.useExpiry, allowDue: store.allowDue, useInstallment: store.useInstallment, payMethodIds: shopMethodIds(store), shopType: store.shopType, district: store.district, thana: store.thana, setupPending: store.setupPending, smsBalance: store.smsBalance, companyId: store.companyId, companyName: store.company?.name, createdAt: store.createdAt },
         subscription: store.subscription,
         billing: {
           ...req.billing,
@@ -130,6 +134,10 @@ exports.updateStore = async (req, res, next) => {
     // optional features: product variants, IMEI / serial numbers
     if (b.useVariants !== undefined) data.useVariants = !!b.useVariants;
     if (b.useSerials !== undefined) data.useSerials = !!b.useSerials;
+    // warranty: its own switch, on the receipt or not, changed by every seller or only the Admin; invoice barcode on the receipt
+    ["useWarranty", "receiptWarranty", "sellerWarranty", "receiptBarcode"].forEach((k) => {
+      if (b[k] !== undefined && b[k] !== null) data[k] = !!b[k];
+    });
     // unit conversion (kg ↔ gram …): turning it on adds the core standard units the shop is missing (its own
     // units are not touched – the owner maps them in the unit list)
     if (b.useUnitConversion !== undefined) data.useUnitConversion = !!b.useUnitConversion;
@@ -155,7 +163,7 @@ exports.updateStore = async (req, res, next) => {
     return res.status(200).json({
       status: "success",
       message: "Shop details saved",
-      data: { name: store.name, logo: store.logo, address: store.address, phone: store.phone, binNo: store.binNo, receiptSize: store.receiptSize, receiptTerms: store.receiptTerms, useVariants: store.useVariants, useSerials: store.useSerials, useUnitConversion: store.useUnitConversion, useSubCategories: store.useSubCategories, useExpiry: store.useExpiry, allowDue: store.allowDue, useInstallment: store.useInstallment, payMethodIds: shopMethodIds(store), shopType: store.shopType, district: store.district, thana: store.thana },
+      data: { name: store.name, logo: store.logo, address: store.address, phone: store.phone, binNo: store.binNo, receiptSize: store.receiptSize, receiptTerms: store.receiptTerms, useVariants: store.useVariants, useSerials: store.useSerials, ...warrantyOptions(store), useUnitConversion: store.useUnitConversion, useSubCategories: store.useSubCategories, useExpiry: store.useExpiry, allowDue: store.allowDue, useInstallment: store.useInstallment, payMethodIds: shopMethodIds(store), shopType: store.shopType, district: store.district, thana: store.thana },
     });
   } catch (error) {
     logger.error(`Store update error: ${error.message}`);
@@ -190,7 +198,7 @@ exports.getSmsSettings = async (req, res, next) => {
 };
 
 /**
- * Body: { language, events: { sale, payment, daily_summary }, templates: { key: text | "" }, ownerPhone, saleItems }.
+ * Body: { language, events: { sale, payment, daily_summary, warranty_ready }, templates: { key: text | "" }, ownerPhone, saleItems }.
  * Empty template = default. saleItems: "none" | "names" | "details" (products in the sale SMS).
  */
 exports.updateSmsSettings = async (req, res, next) => {
@@ -200,7 +208,7 @@ exports.updateSmsSettings = async (req, res, next) => {
     const cur = store.smsSettings && typeof store.smsSettings === "object" ? store.smsSettings : {};
     const next_ = { ...cur };
     if (b.language) next_.language = b.language === "bn" ? "bn" : "en";
-    if (b.events) next_.events = { sale: !!b.events.sale, payment: !!b.events.payment, daily_summary: !!b.events.daily_summary };
+    if (b.events) next_.events = { sale: !!b.events.sale, payment: !!b.events.payment, daily_summary: !!b.events.daily_summary, warranty_ready: !!(b.events.warranty_ready ?? cur.events?.warranty_ready) };
     if (b.templates) {
       const t = {};
       smsService.EVENT_KEYS.forEach((k) => {

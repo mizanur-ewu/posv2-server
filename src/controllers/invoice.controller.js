@@ -163,13 +163,16 @@ const posGuard = async (req, { lines, billDiscount, confirmBelowCost }, original
   }
 };
 
+/** Shop option "Sellers can change the warranty" is off: only the Admin role gives another warranty than the product's. */
+const warrantyFixed = (store, role) => store?.sellerWarranty === false && !role?.system;
+
 /** POS sale. Changing a price or giving a discount needs those rights on the POS page. */
 exports.createPosInvoice = async (req, res, next) => {
   try {
     const { soldToId, lines = [], billDiscount = 0, vatPercent = 0, payments = [] } = req.body;
     await posGuard(req, req.body);
 
-    const store = await prisma.store.findUnique({ where: { id: req.storeId }, select: { allowDue: true } });
+    const store = await prisma.store.findUnique({ where: { id: req.storeId }, select: { allowDue: true, sellerWarranty: true } });
     // installment sale (optional body.installment): needs its own right; what is not paid now goes on the plan
     const inst = req.body.installment && typeof req.body.installment === "object" ? req.body.installment : null;
     if (inst && !roleCan(req.role, req.subscription, "installments", "create")) throw apiError.forbidden("You can't sell on installments");
@@ -186,6 +189,7 @@ exports.createPosInvoice = async (req, res, next) => {
         billDiscount: Number(billDiscount) || 0,
         vatPercent: Number(vatPercent) || 0,
         payments: Array.isArray(payments) ? payments : [],
+        warrantyFixed: warrantyFixed(store, req.role),
         ...coupon,
       });
       if (!inst) return inv;
@@ -232,7 +236,7 @@ exports.updatePosInvoice = async (req, res, next) => {
     }
     await posGuard(req, req.body, original);
     const { soldToId, lines = [], billDiscount = 0, vatPercent = 0, payments = [] } = req.body;
-    const store = await prisma.store.findUnique({ where: { id: req.storeId }, select: { allowDue: true } });
+    const store = await prisma.store.findUnique({ where: { id: req.storeId }, select: { allowDue: true, sellerWarranty: true } });
     const invoice = await stockTransaction(ctxOf(req), async (work) => {
       // coupon (optional): this sale doesn't count against its limits, and a coupon it already had stays valid
       const coupon = await couponForSale(work.tx, req.storeId, { ...req.body, customerId: soldToId, excludeInvoiceId: original.id, keepId: original.couponId });
@@ -243,6 +247,7 @@ exports.updatePosInvoice = async (req, res, next) => {
         billDiscount: Number(billDiscount) || 0,
         vatPercent: Number(vatPercent) || 0,
         payments: Array.isArray(payments) ? payments : [],
+        warrantyFixed: warrantyFixed(store, req.role),
         ...coupon,
       });
     });
