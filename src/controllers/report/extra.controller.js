@@ -31,6 +31,8 @@ const periodOf = (req) => {
   };
 };
 
+exports.periodOf = periodOf; // also the warranty report
+
 const ok = (res, data) => res.status(200).json({ status: "success", data });
 
 /** Product of a row, or its parent (variants) when the row itself has no value for `field`. */

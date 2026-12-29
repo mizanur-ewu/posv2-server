@@ -78,6 +78,7 @@ const moneyMoves = async (client, storeId, { from, to, userId = null, methodId =
       date: p.date,
       kind: p.dueCollection ? "due_collection" : "sale",
       ref: p.invoice?.invoiceNo,
+      invoiceId: p.salesInvoiceId,
       party: C.get(p.customerId || p.invoice?.soldToId)?.name || "Walk-in customer",
       methodId: p.paymentMethodId,
       userId: p.createdById,
@@ -102,7 +103,7 @@ const moneyMoves = async (client, storeId, { from, to, userId = null, methodId =
     }),
   );
   returns.forEach((r) =>
-    add({ id: `sr:${r.id}`, at: r.returnDate, date: dayjs(r.returnDate).format("YYYY-MM-DD"), kind: "refund", ref: `${r.returnNo} (${r.invoice?.invoiceNo || ""})`, party: C.get(r.customerId)?.name || "Walk-in customer", methodId: r.paymentMethodId, userId: r.createdById, out: r.refundAmount }),
+    add({ id: `sr:${r.id}`, at: r.returnDate, date: dayjs(r.returnDate).format("YYYY-MM-DD"), kind: "refund", ref: `${r.returnNo} (${r.invoice?.invoiceNo || ""})`, invoiceId: r.invoiceId, party: C.get(r.customerId)?.name || "Walk-in customer", methodId: r.paymentMethodId, userId: r.createdById, out: r.refundAmount }),
   );
   expenses.forEach((e) => add({ id: `ex:${e.id}`, at: e.createdAt, date: e.date, kind: "expense", ref: e.category?.name, note: e.remark, methodId: e.paymentMethodId, userId: e.createdById, out: e.amount }));
   supplierPays.forEach((p) =>

@@ -26,6 +26,44 @@ const periodOf = (req) => {
   return { from, to, days, prevFrom, prevTo: from.subtract(1, "millisecond") };
 };
 
+exports.periodOf = periodOf;
+
+/** Adjustments that are a loss. Defective IMEI units (customer return / warranty replacement) are one until they go back to the supplier. */
+const LOSS_TYPES = ["damage", "expired", "lost", "defective", "warranty_replacement"];
+exports.LOSS_TYPES = LOSS_TYPES;
+
+/** Which figures open their list of records for the signed-in role (used by GET /dashboard/details, and by the screen to know what can be tapped). */
+const canOpen = (req) => {
+  const can = (page) => roleCan(req.role, req.subscription, page);
+  const sales = can("invoices") || can("reports");
+  const cash = sales || can("cashClosing");
+  const dealer = can("issues") || can("orders") || can("settlement");
+  return {
+    sales,
+    money: { collected: cash, refunded: cash, staff: can("customerDues") || can("reports"), sr_deposit: dealer, expense: can("expenses"), supplier: can("stock") || can("supplierPayments") },
+    due: can("customerDues"),
+    stock: can("inventory") || can("stock") || can("reports"),
+    dealer,
+    adjustments: can("adjustments") || can("reports"),
+  };
+};
+exports.canOpen = canOpen;
+
+/** Products (all their prices together) with less than LOW_STOCK left, the least first. After a price change the old price has 0 left, but the product is not out of stock. */
+const lowStock = (skus) => {
+  const perProduct = new Map();
+  skus
+    .filter((s) => s.soldQuantity > 0 || s.stockQuantity > 0 || s.issuedQuantity > 0)
+    .forEach((s) => {
+      const p = perProduct.get(s.productId);
+      if (!p) perProduct.set(s.productId, { ...s });
+      // shown under the price that is still in stock, else the newest one
+      else perProduct.set(s.productId, { ...(s.stockQuantity > 0 || p.stockQuantity <= 0 ? s : p), stockQuantity: r3(p.stockQuantity + s.stockQuantity), issuedQuantity: r3(p.issuedQuantity + s.issuedQuantity) });
+    });
+  return [...perProduct.values()].filter((s) => s.stockQuantity < LOW_STOCK).sort((a, b) => a.stockQuantity - b.stockQuantity);
+};
+exports.lowStock = lowStock;
+
 /** Sales figures for a list of invoice views. */
 const salesTotals = (invs) => {
   const net = sum(invs, "totalAmount");
@@ -160,7 +198,7 @@ exports.getDashboard = async (req, res, next) => {
     const catName = new Map(expenseCats.map((c) => [c.id, c.name]));
     const expCat = {};
     expenses.forEach((e) => {
-      expCat[e.categoryId] ||= { name: catName.get(e.categoryId) || "—", amount: 0, count: 0 };
+      expCat[e.categoryId] ||= { id: e.categoryId, name: catName.get(e.categoryId) || "—", amount: 0, count: 0 };
       expCat[e.categoryId].amount = r2(expCat[e.categoryId].amount + e.amount);
       expCat[e.categoryId].count += 1;
     });
@@ -184,8 +222,7 @@ exports.getDashboard = async (req, res, next) => {
       adj[a.adjustmentType].count += 1;
       adj[a.adjustmentType].amount = r2(adj[a.adjustmentType].amount + a.amount);
     });
-    // defective IMEI units (customer return / warranty replacement) are a loss until they go back to the supplier
-    const stockLoss = r2(["damage", "expired", "lost", "defective", "warranty_replacement"].reduce((a, k) => a + (adj[k]?.amount || 0), 0) - (adj.count_gain?.amount || 0));
+    const stockLoss = r2(LOSS_TYPES.reduce((a, k) => a + (adj[k]?.amount || 0), 0) - (adj.count_gain?.amount || 0));
 
     // the same money as the cash book (all methods). Only the lines this role may see are added up, and when some
     // are hidden there is no "left in hand": the difference would give the hidden amounts away
@@ -276,17 +313,7 @@ exports.getDashboard = async (req, res, next) => {
         days: dayjs(l.expiryDate).diff(now.startOf("day"), "day"),
       }))
       .sort((a, b) => a.days - b.days);
-    // per product, all its prices together: after a price change the old price has 0 left, but the product is not out of stock
-    const perProduct = new Map();
-    skus
-      .filter((s) => s.soldQuantity > 0 || s.stockQuantity > 0 || s.issuedQuantity > 0)
-      .forEach((s) => {
-        const p = perProduct.get(s.productId);
-        if (!p) perProduct.set(s.productId, { ...s });
-        // shown under the price that is still in stock, else the newest one
-        else perProduct.set(s.productId, { ...(s.stockQuantity > 0 || p.stockQuantity <= 0 ? s : p), stockQuantity: r3(p.stockQuantity + s.stockQuantity), issuedQuantity: r3(p.issuedQuantity + s.issuedQuantity) });
-      });
-    const low = [...perProduct.values()].filter((s) => s.stockQuantity < LOW_STOCK).sort((a, b) => a.stockQuantity - b.stockQuantity);
+    const low = lowStock(skus);
     const stock = {
       products: new Set(live.map((s) => s.productId)).size,
       skus: live.length,
@@ -338,6 +365,7 @@ exports.getDashboard = async (req, res, next) => {
       stock,
       dealer: dealerData,
       recentInvoices: await invoiceViews(prisma, L, recent),
+      opens: canOpen(req), // which figures open their list (GET /dashboard/details)
     };
     return res.status(200).json({ status: "success", data });
   } catch (error) {

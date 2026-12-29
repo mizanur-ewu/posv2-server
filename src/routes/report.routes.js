@@ -17,6 +17,7 @@ const {
   getPurchaseReport,
   getVatReport,
 } = require("../controllers/report/extra.controller");
+const { getWarrantyReport } = require("../controllers/report/warranty.controller");
 const authenticateJWT = require("../middlewares/authenticateJWT");
 const authorizePermission = require("../middlewares/authorizePermission");
 
@@ -37,5 +38,6 @@ router.get("/salesBy", authenticateJWT, authorizePermission("reports"), getSales
 router.get("/deadStock", authenticateJWT, authorizePermission("reports"), getDeadStock); // ?days=60
 router.get("/purchases", authenticateJWT, authorizePermission("reports"), getPurchaseReport);
 router.get("/vat", authenticateJWT, authorizePermission("reports"), getVatReport);
+router.get("/warranty", authenticateJWT, authorizePermission("reports"), getWarrantyReport);
 
 module.exports = router;
